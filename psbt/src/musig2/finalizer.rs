@@ -19,9 +19,14 @@ use std::collections::HashMap;
 
 use super::shares::aggregate_ecdh_shares;
 use crate::signer::extract_eligible_input_pubkey;
-use psbt_v2::Psbt;
+use psbt_v2::{Psbt, TxModifiableFlags};
 
-/// Verify and aggregate MuSig2 ECDH contributions, then set every SP output.
+/// Verify and aggregate MuSig2 ECDH contributions, then derive every SP output
+/// script: set it when still unresolved, or check it when the signers already
+/// resolved it.
+///
+/// The Finalizer clears the MuSig2 partial shares, so this is the only point
+/// where a MuSig2 PSBT's SP outputs can be verified; call it before finalizing.
 pub fn finalize_sp_outputs(secp: &Secp256k1<secp256k1::All>, psbt: &mut Psbt) -> Result<()> {
     let aggregated = aggregate_ecdh_shares(psbt, secp)?;
 
@@ -29,9 +34,11 @@ pub fn finalize_sp_outputs(secp: &Secp256k1<secp256k1::All>, psbt: &mut Psbt) ->
     // compute `input_hash = hash_BIP0352/Inputs(min_outpoint || A_sum)`.
     let mut transaction_inputs = TransactionInputs::with_capacity(psbt.inputs.len());
     for (vin, input) in psbt.inputs.iter().enumerate() {
-        let outpoint =
-            OutPoint::from_txid_and_vout(&input.previous_txid.to_string(), input.spent_output_index)
-                .map_err(|e| anyhow!("build outpoint: {e}"))?;
+        let outpoint = OutPoint::from_txid_and_vout(
+            &input.previous_txid.to_string(),
+            input.spent_output_index.into(),
+        )
+        .map_err(|e| anyhow!("build outpoint: {e}"))?;
         let spk = &crate::signer::funding_output(input)
             .map_err(|e| anyhow!("funding utxo: {e}"))?
             .script_pubkey;
@@ -74,10 +81,20 @@ pub fn finalize_sp_outputs(secp: &Secp256k1<secp256k1::All>, psbt: &mut Psbt) ->
             .filter(|keys| !keys.is_empty())
             .map(|keys| keys.remove(0))
             .ok_or_else(|| anyhow!("no derived output key for output {output_idx}"))?;
-        psbt.outputs[output_idx].script_pubkey =
-            ScriptBuf::new_p2tr_tweaked(TweakedPublicKey::dangerous_assume_tweaked(xonly));
+        let derived = ScriptBuf::new_p2tr_tweaked(TweakedPublicKey::dangerous_assume_tweaked(xonly));
+        let output = &mut psbt.outputs[output_idx];
+        if output.script_pubkey.is_empty() {
+            output.script_pubkey = derived;
+        } else if output.script_pubkey != derived {
+            // The signers committed to this script, so a mismatch means they and
+            // this finalizer disagree on the output; broadcasting would pay a
+            // script the recipient may never find.
+            return Err(anyhow!(
+                "output {output_idx} script does not match the one derived from the ECDH shares"
+            ));
+        }
     }
 
-    psbt.global.tx_modifiable_flags = 0;
+    psbt.global.tx_modifiable_flags = TxModifiableFlags::new();
     Ok(())
 }
