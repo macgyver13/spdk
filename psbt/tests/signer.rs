@@ -50,7 +50,7 @@ fn rng() -> rand::rngs::ThreadRng {
 
 fn commit_derived_outputs(psbt: &mut Psbt, secp: &Secp256k1<secp256k1::All>) {
     let scripts = psbt.derive_sp_output_scripts(secp).unwrap();
-    let mut signer = Signer::new(psbt.clone()).unwrap();
+    let mut signer = Signer::new(psbt.clone().try_resolve().unwrap());
     signer.commit_silent_payment_outputs(scripts).unwrap();
     *psbt = signer.psbt();
 }
@@ -226,13 +226,13 @@ fn new_psbt(outputs: Vec<Output>, outpoints: Vec<OutPoint>) -> Psbt {
     for output in outputs {
         constructor = constructor.output(output).unwrap();
     }
-    let psbt = constructor.psbt().unwrap();
+    let psbt = constructor.psbt();
 
     let mut constructor = Constructor::<InputsOnlyModifiable>::new(psbt).unwrap();
     for outpoint in outpoints {
-        constructor = constructor.input(Input::new(&outpoint));
+        constructor = constructor.input(Input::new(&outpoint)).unwrap();
     }
-    constructor.psbt().unwrap()
+    constructor.psbt()
 }
 
 /// Build an SP P2TR `Input`: the funding output key is `spend_sk + tweak·G` (placed
@@ -264,7 +264,7 @@ fn sp_p2tr_input(
 
 /// Sign input 0 as a BIP-376 silent payment input and write the signature.
 fn sign_sp_input(psbt: Psbt, spend_sk: &SecretKey, secp: &Secp256k1<secp256k1::All>) -> Psbt {
-    let mut signer = Signer::new(psbt).unwrap();
+    let mut signer = Signer::new(psbt.try_resolve().unwrap());
     let verifier = SpOutputVerifier { secp };
     let sigs = signer
         .session(&verifier, &[0], |mut session| {
@@ -276,7 +276,7 @@ fn sign_sp_input(psbt: Psbt, spend_sk: &SecretKey, secp: &Secp256k1<secp256k1::A
             ]
         })
         .unwrap();
-    signer.apply(sigs).unwrap()
+    signer.apply(sigs).unwrap().psbt()
 }
 
 /// Rebuild the sender-side `TransactionInputs` exactly as `compute_sp_outputs` does.
@@ -950,20 +950,20 @@ fn test_sp_input_finalizes_without_tap_internal_key() {
     let psbt = sign_sp_input(psbt, &spend_sk, &secp);
     let sig = psbt.inputs[0].tap_key_sig.expect("tap_key_sig set");
 
-    let finalized = Finalizer::new(psbt)
+    let finalized = Finalizer::new(psbt.try_resolve().unwrap())
         .expect("finalizer")
         .finalize(&secp)
-        .expect("SP input must finalize");
+        .expect("SP input must finalize")
+        .psbt();
     let witness = finalized.inputs[0]
         .final_script_witness
         .as_ref()
         .expect("final witness set");
     assert_eq!(witness.to_vec(), vec![sig.to_vec()]);
 
-    let tx = Extractor::new(finalized)
+    let tx = Extractor::new(finalized.try_resolve().unwrap())
         .expect("Transaction finalized")
-        .extract_tx()
-        .expect("extract tx");
+        .extract_tx();
     assert_eq!(tx.input[0].witness.to_vec(), vec![sig.to_vec()]);
 }
 
@@ -1564,7 +1564,7 @@ fn test_session_rejects_signing_outside_declared_inputs() {
         (p2wpkh_input(&secp, outpoint(0), &alice_sk), &alice_sk),
         (p2wpkh_input(&secp, outpoint(1), &bob_sk), &bob_sk),
     );
-    let mut signer = Signer::new(psbt).unwrap();
+    let mut signer = Signer::new(psbt.try_resolve().unwrap());
     let verifier = SpOutputVerifier { secp: &secp };
     let result = signer.session(&verifier, &[0], |session| {
         session.signable_input(1).map(|_| ())

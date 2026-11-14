@@ -9,14 +9,19 @@
 
 use std::fmt;
 
-use bitcoin::Transaction;
-use psbt_v2::{ExtractError, ExtractTxFeeRateError, Extractor, Psbt};
+use bitcoin::{FeeRate, Transaction};
+use psbt_v2::{DetermineLockTimeError, ExtractError, Extractor, Psbt};
 use secp256k1::{Secp256k1, Signing, Verification};
 use silentpayments::TransactionInputs;
 use silentpayments::utils::OutPoint as SpOutPoint;
 use silentpayments::utils::receiving::get_pubkey_from_input;
 
 use super::signer::{SpSignerError, derive_sp_output_scripts_from_inputs, funding_output};
+
+/// Fee rate above which extraction fails, guarding against an absurd fee.
+///
+/// psbt-v2 dropped its default limit; this keeps its former value of 25,000 sat/vB.
+pub const MAX_FEE_RATE: FeeRate = FeeRate::from_sat_per_vb_u32(25_000);
 
 #[derive(Debug)]
 pub enum SpExtractorError {
@@ -30,10 +35,10 @@ pub enum SpExtractorError {
     Derive(SpSignerError),
     /// A silent payment output does not match the script derived from the ECDH shares.
     OutputScriptMismatch { index: usize },
-    /// rust-psbt refused to build an extractor for the PSBT.
+    /// The PSBT's lock time could not be resolved.
+    LockTime(DetermineLockTimeError),
+    /// rust-psbt refused to extract the transaction.
     Extractor(ExtractError),
-    /// rust-psbt failed to extract the transaction.
-    ExtractTx(ExtractTxFeeRateError),
 }
 
 impl fmt::Display for SpExtractorError {
@@ -48,8 +53,8 @@ impl fmt::Display for SpExtractorError {
                 f,
                 "silent payment output {index} does not match the script derived from the ECDH shares"
             ),
+            E::LockTime(e) => write!(f, "cannot resolve the lock time: {e}"),
             E::Extractor(e) => write!(f, "cannot extract: {e}"),
-            E::ExtractTx(e) => write!(f, "cannot extract the transaction: {e}"),
         }
     }
 }
@@ -60,8 +65,8 @@ impl std::error::Error for SpExtractorError {
         match self {
             E::InputPubkey { error, .. } => Some(error),
             E::Derive(e) => Some(e),
+            E::LockTime(e) => Some(e),
             E::Extractor(e) => Some(e),
-            E::ExtractTx(e) => Some(e),
             E::OutputScriptMismatch { .. } => None,
         }
     }
@@ -143,9 +148,9 @@ impl SpExtractorExt for Psbt {
         C: Signing + Verification,
     {
         self.verify_sp_output_scripts(secp)?;
-        Extractor::new(self)
+        Extractor::new(self.try_resolve().map_err(SpExtractorError::LockTime)?)
             .map_err(SpExtractorError::Extractor)?
-            .extract_tx()
-            .map_err(SpExtractorError::ExtractTx)
+            .extract_tx_with_fee_limit(MAX_FEE_RATE)
+            .map_err(SpExtractorError::Extractor)
     }
 }
