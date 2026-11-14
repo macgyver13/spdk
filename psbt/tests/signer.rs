@@ -977,6 +977,32 @@ fn test_single_signer_sp_input_receiver_can_scan() {
 /// the key-spend path on `tap_internal_key`, making every SP spend
 /// unfinalizable ("failed to finalize input at index N") even though the
 /// signature was present and valid.
+/// A held spend key that `sp_tweak` does not turn into the output key is a malformed PSBT, not
+/// an input this signer lacks, so share generation must fail.
+#[test]
+fn test_share_generation_rejects_a_mismatched_sp_tweak() {
+    let secp = secp();
+    let input_spend_sk = sk(1);
+    let scan_pk = pk(&secp, 2);
+    let spend_pk = pk(&secp, 3);
+
+    let mut psbt = new_psbt(vec![sp_output(&scan_pk, &spend_pk)], vec![outpoint(0)]);
+    psbt.inputs[0] = sp_p2tr_input(&secp, outpoint(0), &input_spend_sk, sk(7).secret_bytes());
+    psbt.inputs[0].sp_tweak = Some(sk(8).secret_bytes());
+
+    let result = psbt.add_ecdh_shares(&secp, &mut rng(), &input_spend_sk, ShareMode::Global);
+    assert!(
+        matches!(
+            result,
+            Err(SpSignerError::SpendKey {
+                vin: 0,
+                error: SignError::SilentPaymentTweakMismatch
+            })
+        ),
+        "got {result:?}"
+    );
+}
+
 #[test]
 fn test_sp_input_finalizes_without_tap_internal_key() {
     let secp = secp();
