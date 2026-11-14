@@ -22,11 +22,11 @@ use std::fmt;
 use bitcoin::key::TweakedPublicKey;
 use bitcoin::{CompressedPublicKey, ScriptBuf, XOnlyPublicKey};
 use psbt_v2::{
-    FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentInput,
+    FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SignError, SilentPaymentInput,
     SilentPaymentSignerError, SilentPaymentSignerVerifier, SpV0Info,
 };
 use secp256k1::rand::{CryptoRng, RngCore};
-use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, SecretKey, Signing, Verification};
+use secp256k1::{Parity, PublicKey, Secp256k1, SecretKey, Signing, Verification};
 use silentpayments::sending::generate_recipient_pubkeys;
 use silentpayments::utils::OutPoint as SpOutPoint;
 use silentpayments::utils::receiving::is_eligible;
@@ -61,6 +61,9 @@ pub enum SpSignerError {
     },
     /// `sp_tweak` is not a valid secp256k1 scalar.
     InvalidSpTweak { vin: usize },
+    /// rust-psbt's BIP-376 spend key lookup failed, for example because `keys` holds the spend
+    /// key but `sp_tweak` does not turn it into the output key.
+    SpendKey { vin: usize, error: SignError },
     /// Structurally malformed input (e.g. `sp_tweak` set on a non-P2TR input).
     MalformedInput { vin: usize, detail: &'static str },
     /// [`ShareMode::Global`]: an eligible input's key could not be resolved from the
@@ -115,6 +118,9 @@ impl fmt::Display for SpSignerError {
                 "no DLEQ proof for the global share of scan key {scan_key}"
             ),
             E::InvalidSpTweak { vin } => write!(f, "input {vin}: sp_tweak is not a valid scalar"),
+            E::SpendKey { vin, error } => {
+                write!(f, "input {vin}: spend key lookup failed: {error}")
+            }
             E::MalformedInput { vin, detail } => write!(f, "input {vin}: malformed: {detail}"),
             E::KeyResolution { vin } => write!(
                 f,
@@ -150,6 +156,7 @@ impl std::error::Error for SpSignerError {
         match self {
             E::FundingUtxo(e) => Some(e),
             E::Eligibility(e) => Some(e),
+            E::SpendKey { error, .. } => Some(error),
             E::SilentPayments(e) => Some(e),
             E::Secp256k1(e) => Some(e),
             _ => None,
@@ -713,16 +720,14 @@ fn is_ecdh_contributing(input: &Input, vin: usize) -> Result<bool, SpSignerError
 /// The lookup strategy mirrors upstream signing so that the set of inputs we
 /// contribute ECDH shares for is exactly the set of inputs we can later sign:
 ///
-/// - **SP P2TR** (`sp_tweak` set): requests the *untweaked* spend key from
-///   `sp_spend_bip32_derivations` (BIP-32 first, then pubkey), falling back to candidate spend keys
-///   recovered from the output key when the map is empty — the same fallback rust-psbt's
-///   `Input::silent_payment_secret_key` uses. The tweak is applied after lookup and verified
-///   against the prevout's output key, so a wrong or malicious `sp_tweak` fails closed here.
+/// - **SP P2TR** (`sp_tweak` set): rust-psbt's `Input::silent_payment_secret_key`, the lookup
+///   signing uses. It verifies the tweaked key against the prevout's output key, so a wrong or
+///   malicious `sp_tweak` fails closed here. A `keys` backend error counts as not found.
 /// - **Plain P2TR**: requests the even-lifted output key by pubkey, like upstream's taproot
 ///   key-spend path in `SigningSession::get_input_sigs`.
 /// - **P2WPKH / P2PKH / P2SH-P2WPKH**: requests the `bip32_derivations` key the funding script
-///   commits to, as named by `Input::silent_payment_input`. Any other key would produce a share
-///   the receiver can never match.
+///   commits to, as named by `Input::silent_payment_input`. Any other key would produce a share the
+///   receiver can never match.
 ///
 /// Returns `Ok(None)` for inputs that are not eligible or not owned by `keys`.
 fn resolve_owned_eligible_key<C, K>(
@@ -751,42 +756,19 @@ where
             })
     };
 
-    if let Some(tweak_bytes) = input.sp_tweak {
+    if input.sp_tweak.is_some() {
         if !spk.is_p2tr() {
             return Err(SpSignerError::MalformedInput {
                 vin,
                 detail: "sp_tweak set on a non-P2TR input",
             });
         }
-        let tweak = Scalar::from_be_bytes(tweak_bytes)
-            .map_err(|_| SpSignerError::InvalidSpTweak { vin })?;
-        let output_xonly = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..34])?;
-
-        // BIP-376: the derivation map is keyed by the *untweaked* spend key.
-        for (spend_key, key_source) in &input.sp_spend_bip32_derivations {
-            let sk = match get(KeyRequest::Bip32(key_source.clone()))? {
-                Some(sk) => Some(sk),
-                None => get(KeyRequest::Pubkey(bitcoin::PublicKey::from(*spend_key)))?,
-            };
-            if let Some(tweaked) =
-                sk.and_then(|sk| apply_tweak_and_verify(secp, sk, tweak, output_xonly))
-            {
-                return Ok(Some(tweaked));
-            }
-        }
-
-        // Fallback for an unpopulated map: recover candidate spend keys from the
-        // output key, mirroring rust-psbt's signing fallback.
-        if input.sp_spend_bip32_derivations.is_empty() {
-            for candidate in spend_key_candidates(output_xonly, tweak, secp) {
-                if let Some(tweaked) = get(KeyRequest::Pubkey(candidate))?
-                    .and_then(|sk| apply_tweak_and_verify(secp, sk, tweak, output_xonly))
-                {
-                    return Ok(Some(tweaked));
-                }
-            }
-        }
-        return Ok(None);
+        return input
+            .silent_payment_secret_key(keys, secp)
+            .map_err(|error| match error {
+                SignError::InvalidSpTweak => SpSignerError::InvalidSpTweak { vin },
+                error => SpSignerError::SpendKey { vin, error },
+            });
     }
 
     if spk.is_p2tr() {
@@ -810,42 +792,6 @@ where
         None => get(KeyRequest::Pubkey(pk))?,
     };
     Ok(sk.filter(|sk| sk.public_key(secp) == pk.inner))
-}
-
-/// Apply `sp_tweak` to a candidate spend key and check it produces the prevout's
-/// output key (x-only comparison). This is the fail-closed BIP-376 tweak check.
-fn apply_tweak_and_verify<C: Signing>(
-    secp: &Secp256k1<C>,
-    spend_sk: SecretKey,
-    tweak: Scalar,
-    output_key: XOnlyPublicKey,
-) -> Option<SecretKey> {
-    let tweaked = spend_sk.add_tweak(&tweak).ok()?;
-    (tweaked.x_only_public_key(secp).0 == output_key).then_some(tweaked)
-}
-
-/// Candidate untweaked spend keys for an SP output key: `output_key - tweak·G`
-/// under both parities. Mirrors rust-psbt's private `spend_key_candidates`.
-fn spend_key_candidates<C: Signing + Verification>(
-    output_key: XOnlyPublicKey,
-    tweak: Scalar,
-    secp: &Secp256k1<C>,
-) -> Vec<bitcoin::PublicKey> {
-    if tweak == Scalar::ZERO {
-        return [Parity::Even, Parity::Odd]
-            .into_iter()
-            .map(|p| bitcoin::PublicKey::new(output_key.public_key(p)))
-            .collect();
-    }
-    let Ok(tweak_sk) = SecretKey::from_slice(&tweak.to_be_bytes()) else {
-        return Vec::new();
-    };
-    let negated_tweak_key = tweak_sk.public_key(secp).negate(secp);
-    [Parity::Even, Parity::Odd]
-        .into_iter()
-        .filter_map(|p| output_key.public_key(p).combine(&negated_tweak_key).ok())
-        .map(bitcoin::PublicKey::new)
-        .collect()
 }
 
 /// Convert a `rust_dleq` proof into the PSBT-serializable proof type.
