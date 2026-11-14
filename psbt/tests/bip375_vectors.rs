@@ -23,7 +23,7 @@ struct TestVectors {
 struct TestVector {
     description: String,
     psbt: String,
-    supplementary: Supplementary,
+    task: Task,
 }
 
 /// Declared expected outcome for a vector. This is the single source of truth that drives
@@ -36,11 +36,8 @@ enum Task {
     Finalize,
     FailSign,
     FailDeserialize,
-}
-
-#[derive(Debug, Deserialize)]
-struct Supplementary {
-    task: Task,
+    FailExtract,
+    Deserialize,
 }
 
 type VectorResult = Result<Option<String>, String>;
@@ -128,6 +125,12 @@ fn run_finalize(vector: &TestVector) -> VectorResult {
     }
 }
 
+fn run_deserialize(vector: &TestVector) -> VectorResult {
+    parse_psbt(&vector.psbt).expect("valid vector must deserialize through rust-psbt");
+
+    Ok(None)
+}
+
 fn run_sign(vector: &TestVector) -> VectorResult {
     let psbt = parse_psbt(&vector.psbt).expect("valid vector must deserialize through rust-psbt");
     match psbt.silent_payment_signer_checks() {
@@ -160,21 +163,34 @@ fn run_fail_deserialize(vector: &TestVector) -> VectorResult {
     }
 }
 
+fn run_fail_extract(vector: &TestVector) -> VectorResult {
+    let psbt = parse_psbt(&vector.psbt)
+        .map_err(|e| format!("fail_extract should parse but did not: {e}"))?;
+    match psbt.extract_tx(&Secp256k1::new()) {
+        Err(e) => Ok(Some(format!("extract failed: {e}"))),
+        Ok(_) => Err("fail_extract task extracted successfully".to_string()),
+    }
+}
+
 fn task_name(task: &Task) -> &'static str {
     match task {
         Task::Sign => "sign",
         Task::Finalize => "finalize",
         Task::FailSign => "fail_sign",
         Task::FailDeserialize => "fail_deserialize",
+        Task::FailExtract => "fail_extract",
+        Task::Deserialize => "deserialize",
     }
 }
 
 fn run_vector(vector: &TestVector) -> VectorResult {
-    match vector.supplementary.task {
+    match vector.task {
         Task::Finalize => run_finalize(vector),
         Task::Sign => run_sign(vector),
         Task::FailSign => run_fail_sign(vector),
         Task::FailDeserialize => run_fail_deserialize(vector),
+        Task::FailExtract => run_fail_extract(vector),
+        Task::Deserialize => run_deserialize(vector),
     }
 }
 
@@ -191,23 +207,19 @@ fn test_bip375_vectors_match_task() {
             Ok(Some(reason)) if show_pass_output => {
                 println!(
                     "PASS: {}: {}\n  {}",
-                    task_name(&vector.supplementary.task),
+                    task_name(&vector.task),
                     vector.description,
                     reason
                 );
             }
             Ok(None) if show_pass_output => {
-                println!(
-                    "PASS: {}: {}",
-                    task_name(&vector.supplementary.task),
-                    vector.description
-                );
+                println!("PASS: {}: {}", task_name(&vector.task), vector.description);
             }
             Ok(_) => {}
             Err(reason) => {
                 println!(
                     "FAILED: {}: {}\n  {}",
-                    task_name(&vector.supplementary.task),
+                    task_name(&vector.task),
                     vector.description,
                     reason
                 );
@@ -232,11 +244,7 @@ fn test_bip375_extractor_verifies_sp_output_scripts() {
     let vectors = load_vectors();
     let mut failures = Vec::new();
 
-    for vector in vectors
-        .valid
-        .iter()
-        .filter(|v| v.supplementary.task == Task::Finalize)
-    {
+    for vector in vectors.valid.iter().filter(|v| v.task == Task::Finalize) {
         let psbt =
             parse_psbt(&vector.psbt).expect("valid vector must deserialize through rust-psbt");
         let finalized = match psbt
