@@ -50,9 +50,7 @@ fn rng() -> rand::rngs::ThreadRng {
 
 fn commit_derived_outputs(psbt: &mut Psbt, secp: &Secp256k1<secp256k1::All>) {
     let scripts = psbt.derive_sp_output_scripts(secp).unwrap();
-    let mut signer = Signer::new(psbt.clone().try_resolve().unwrap());
-    signer.commit_silent_payment_outputs(scripts).unwrap();
-    *psbt = signer.psbt();
+    *psbt = psbt.clone().commit_silent_payment_outputs(scripts).unwrap();
 }
 
 fn sk(byte: u8) -> SecretKey {
