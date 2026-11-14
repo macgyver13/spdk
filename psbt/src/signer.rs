@@ -20,17 +20,19 @@ use std::collections::HashMap;
 use std::fmt;
 
 use bitcoin::key::TweakedPublicKey;
-use bitcoin::taproot::ControlBlock;
 use bitcoin::{CompressedPublicKey, ScriptBuf, XOnlyPublicKey};
-use psbt_v2::{FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentVerifier, SpV0Info};
+use psbt_v2::{
+    FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentInput,
+    SilentPaymentSignerError, SilentPaymentVerifier, SpV0Info,
+};
 use secp256k1::rand::{CryptoRng, RngCore};
 use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, SecretKey, Signing, Verification};
 use silentpayments::sending::generate_recipient_pubkeys;
+use silentpayments::utils::OutPoint as SpOutPoint;
 use silentpayments::utils::receiving::is_eligible;
 use silentpayments::utils::sending::{
     GlobalSenderEcdhShare, NormalizedSecretKey, PartialSenderEcdhShare,
 };
-use silentpayments::utils::{NUMS_H, OutPoint as SpOutPoint};
 use silentpayments::{
     NonEmptyArray, SilentPaymentKeyMaterial, SpVersion, TransactionInputs, TransactionSharedSecret,
 };
@@ -44,14 +46,9 @@ pub enum SpSignerError {
     /// will learn it from the finalized witness, so deriving without it would
     /// commit to the wrong input set.
     MissingInputPubkey { vin: usize },
-    /// A P2SH input has no `redeem_script`. Whether it is P2SH-P2WPKH, and so contributes to the
-    /// ECDH, is only knowable from the redeem script, which the receiver reads from the final
-    /// scriptSig.
-    MissingRedeemScript { vin: usize },
-    /// The declared `redeem_script` does not hash to the P2SH funding script. The receiver uses
-    /// the redeem script from the final scriptSig, so a declared script that does not match the
-    /// prevout cannot be used to decide whether the input contributes.
-    RedeemScriptMismatch { vin: usize },
+    /// rust-psbt cannot tell whether the input contributes to the ECDH, for example a P2SH input
+    /// without a `redeem_script` or with one that does not hash to its funding script.
+    Eligibility(SilentPaymentSignerError),
     /// No ECDH share for this scan key on the given input.
     MissingShare {
         scan_key: CompressedPublicKey,
@@ -102,14 +99,7 @@ impl fmt::Display for SpSignerError {
                 f,
                 "input {vin}: BIP-352 eligible but its pubkey cannot be named from the PSBT"
             ),
-            E::MissingRedeemScript { vin } => write!(
-                f,
-                "input {vin}: P2SH without a redeem script, cannot tell whether it is P2SH-P2WPKH"
-            ),
-            E::RedeemScriptMismatch { vin } => write!(
-                f,
-                "input {vin}: redeem script does not hash to the P2SH funding script"
-            ),
+            E::Eligibility(e) => write!(f, "cannot classify input for the ECDH: {e}"),
             E::MissingShare { scan_key, vin } => {
                 write!(f, "no ECDH share for scan key {scan_key} on input {vin}")
             }
@@ -159,6 +149,7 @@ impl std::error::Error for SpSignerError {
         use SpSignerError as E;
         match self {
             E::FundingUtxo(e) => Some(e),
+            E::Eligibility(e) => Some(e),
             E::SilentPayments(e) => Some(e),
             E::Secp256k1(e) => Some(e),
             _ => None,
@@ -169,6 +160,12 @@ impl std::error::Error for SpSignerError {
 impl From<FundingUtxoError> for SpSignerError {
     fn from(value: FundingUtxoError) -> Self {
         Self::FundingUtxo(value)
+    }
+}
+
+impl From<SilentPaymentSignerError> for SpSignerError {
+    fn from(value: SilentPaymentSignerError) -> Self {
+        Self::Eligibility(value)
     }
 }
 
@@ -424,10 +421,13 @@ impl SpSignerExt for Psbt {
                 input.spent_output_index.into(),
             )?;
             let spk = funding_output(input)?.script_pubkey.to_bytes();
-            let pubkey = extract_eligible_input_pubkey(input, vin)?;
-            if pubkey.is_none() && is_ecdh_contributing(input, vin)? {
-                return Err(SpSignerError::MissingInputPubkey { vin });
-            }
+            let pubkey = match input.silent_payment_input(vin)? {
+                SilentPaymentInput::Ineligible => None,
+                SilentPaymentInput::Eligible(Some(pubkey)) => Some(pubkey.inner),
+                SilentPaymentInput::Eligible(None) => {
+                    return Err(SpSignerError::MissingInputPubkey { vin });
+                }
+            };
             transaction_inputs.push(outpoint, spk, pubkey);
         }
 
@@ -675,161 +675,36 @@ fn collect_sp_v0_keys(psbt: &Psbt) -> Vec<(usize, SpV0Info)> {
     res
 }
 
-/// Extract the BIP-352 input public key from PSBT input fields.
+/// The BIP-352 public key of an input, from rust-psbt's [`Input::silent_payment_input`].
 ///
-/// Returns `Some(pubkey)` for each eligible script type:
-/// - **P2TR**: reads the output key from the funding scriptPubKey, promoted to even parity (BIP-352
-///   §3). This also covers SP inputs (`sp_tweak` set): per BIP-376 the `sp_spend_bip32_derivations`
-///   map key is the *untweaked* spend key `B_spend`, used only for signer key lookup — the key used
-///   for ECDH is the output key itself, which is `B_spend + tweak·G` by construction. Reading it
-///   from the prevout instead of a separately declared field is what makes a wrong or malicious
-///   `sp_tweak` fail closed at key-resolution time.
-/// - **P2TR without `sp_tweak`**: a NUMS_H internal key is skipped only when the prevout commits
-///   to it, through `tap_merkle_root` or a `tap_scripts` control block (BIP-352 §3). A NUMS claim
-///   that does not reproduce the prevout is still eligible. SP inputs (`sp_tweak` set) always have
-///   a key path, so the exception does not apply to them.
-/// - **P2WPKH / P2PKH**: reads from `bip32_derivations`. Only a compressed key is returned: a
-///   P2PKH output committing to an uncompressed key does not contribute (BIP-352).
-/// - **P2SH-P2WPKH**: checks that `redeem_script` is P2WPKH, then reads from `bip32_derivations`.
+/// For P2TR, including SP inputs, it is the prevout's output key lifted to even parity. Reading
+/// it from the prevout makes a wrong or malicious `sp_tweak` fail closed at key resolution.
+/// Otherwise it is the `bip32_derivations` key the funding script commits to.
 ///
-/// Returns `Ok(None)` when the input does not contribute to the ECDH, when the required
-/// PSBT fields are missing, or when no `bip32_derivations` entry verifies against the
-/// funding script. Callers that require a pubkey for every contributing input (share
-/// generation in [`ShareMode::Global`], output derivation) must turn that `None` into an
-/// error themselves.
+/// Returns `Ok(None)` when the input does not contribute to the ECDH, or when it does but the
+/// PSBT does not name its key. Callers that need a key for every contributing input (share
+/// generation in [`ShareMode::Global`], output derivation) must turn that `None` into an error.
 ///
 /// # Errors
 ///
-/// [`SpSignerError::MissingRedeemScript`] for a P2SH input without `redeem_script`.
-/// [`SpSignerError::RedeemScriptMismatch`] when `redeem_script` does not hash to the P2SH
-/// funding script.
+/// [`SpSignerError::Eligibility`] when rust-psbt cannot classify the input.
 pub fn extract_eligible_input_pubkey(
     input: &Input,
     vin: usize,
 ) -> Result<Option<PublicKey>, SpSignerError> {
-    if !is_ecdh_contributing(input, vin)? {
-        return Ok(None);
-    }
-
-    let funding_utxo = funding_output(input)?;
-    let spk = &funding_utxo.script_pubkey;
-
-    if spk.is_p2tr() {
-        // BIP-352 §3: use the taproot **output key** (from the scriptPubKey), not the
-        // internal key. The sender signs with the tweaked private key and the receiver
-        // reads the same key from the scriptPubKey.
-        let output_xonly = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..])?;
-        Ok(Some(output_xonly.public_key(Parity::Even)))
-    } else if spk.is_p2sh() {
-        let Some(redeem_script) = input.redeem_script.as_ref() else {
-            return Ok(None);
-        };
-        Ok(input
-            .bip32_derivations
-            .keys()
-            .find(|pk| pubkey_matches_funding_script(pk, spk, Some(redeem_script)))
-            .map(|pk| pk.inner))
-    } else {
-        // P2WPKH / P2PKH: the pubkey must verify against the funding script —
-        // otherwise the derived secret commits to a key the receiver never sees.
-        Ok(input
-            .bip32_derivations
-            .keys()
-            .find(|pk| pubkey_matches_funding_script(pk, spk, None))
-            .map(|pk| pk.inner))
-    }
+    Ok(match input.silent_payment_input(vin)? {
+        SilentPaymentInput::Ineligible => None,
+        SilentPaymentInput::Eligible(pubkey) => pubkey.map(|pubkey| pubkey.inner),
+    })
 }
 
-/// Whether BIP-352 expects this input to contribute to the ECDH aggregation: an
-/// eligible script, excluding the NUMS_H script-path-only exception (§3). The
-/// exception applies only when a NUMS_H internal key, from `tap_internal_key` and
-/// `tap_merkle_root` or from a `tap_scripts` control block, retweaks to the funding
-/// scriptPubKey. An unauthenticated NUMS claim does not. It also does not apply to SP
-/// inputs (`sp_tweak` set): they always have a key path.
-///
-/// P2SH contributes only as P2SH-P2WPKH, which is only knowable from the redeem
-/// script. A P2SH input without `redeem_script` is an error: the signer needs the
-/// redeem script to know whether the input contributes. A redeem script that does
-/// not hash to the funding script is also an error. The receiver uses the redeem
-/// script pushed in the final scriptSig, which has to match the prevout.
-///
-/// A P2PKH output committing to an uncompressed key does not contribute. The script
-/// hash alone does not reveal the key encoding, so this is only known when
-/// `bip32_derivations` declares the uncompressed key that matches the script.
+/// Whether BIP-352 expects this input to contribute to the ECDH, by rust-psbt's
+/// [`Input::silent_payment_input`].
 fn is_ecdh_contributing(input: &Input, vin: usize) -> Result<bool, SpSignerError> {
-    let spk = &funding_output(input)?.script_pubkey;
-    if !is_eligible(spk.as_bytes()) {
-        return Ok(false);
-    }
-    if spk.is_p2sh() {
-        let redeem_script = input
-            .redeem_script
-            .as_ref()
-            .ok_or(SpSignerError::MissingRedeemScript { vin })?;
-        if ScriptBuf::new_p2sh(&redeem_script.script_hash()) != *spk {
-            return Err(SpSignerError::RedeemScriptMismatch { vin });
-        }
-        return Ok(redeem_script.is_p2wpkh());
-    }
-    if spk.is_p2pkh()
-        && input
-            .bip32_derivations
-            .keys()
-            .any(|pk| !pk.compressed && ScriptBuf::new_p2pkh(&pk.pubkey_hash()) == *spk)
-    {
-        return Ok(false);
-    }
-    if spk.is_p2tr() && input.sp_tweak.is_none() && is_nums_script_path_only(input, spk) {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-/// BIP-352 §3 script-path-only exception.
-///
-/// The PSBT's taproot fields are not committed to by the prevout, so a NUMS claim counts
-/// only when it reproduces `script_pubkey`: either tweaking a NUMS_H `tap_internal_key` by
-/// `tap_merkle_root`, or a control block with a NUMS_H internal key that proves its leaf
-/// against the output key. The control block comes from `tap_scripts`, or from a
-/// script-path `final_script_witness` once the input is finalized.
-fn is_nums_script_path_only(input: &Input, script_pubkey: &bitcoin::ScriptBuf) -> bool {
-    let secp = Secp256k1::verification_only();
-    let is_nums = |key: &XOnlyPublicKey| key.serialize() == NUMS_H;
-
-    if let (Some(internal_key), Some(merkle_root)) = (input.tap_internal_key, input.tap_merkle_root)
-    {
-        if is_nums(&internal_key)
-            && bitcoin::ScriptBuf::new_p2tr(&secp, internal_key, Some(merkle_root))
-                == *script_pubkey
-        {
-            return true;
-        }
-    }
-
-    let Ok(output_key) = XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..]) else {
-        return false;
-    };
-    let commits = |control_block: &ControlBlock, leaf_script: &bitcoin::Script| {
-        is_nums(&control_block.internal_key)
-            && control_block.verify_taproot_commitment(&secp, output_key, leaf_script)
-    };
-    if input
-        .tap_scripts
-        .iter()
-        .any(|(control_block, (leaf_script, _))| commits(control_block, leaf_script))
-    {
-        return true;
-    }
-
-    input
-        .final_script_witness
-        .as_ref()
-        .and_then(|witness| {
-            let leaf_script = witness.taproot_leaf_script()?;
-            let control_block = ControlBlock::decode(witness.taproot_control_block()?).ok()?;
-            Some((leaf_script, control_block))
-        })
-        .is_some_and(|(leaf_script, control_block)| commits(&control_block, leaf_script.script))
+    Ok(matches!(
+        input.silent_payment_input(vin)?,
+        SilentPaymentInput::Eligible(_)
+    ))
 }
 
 /// Resolve the private key for an eligible input owned by `keys`.
@@ -844,9 +719,9 @@ fn is_nums_script_path_only(input: &Input, script_pubkey: &bitcoin::ScriptBuf) -
 ///   against the prevout's output key, so a wrong or malicious `sp_tweak` fails closed here.
 /// - **Plain P2TR**: requests the even-lifted output key by pubkey, like upstream's taproot
 ///   key-spend path in `SigningSession::get_input_sigs`.
-/// - **P2WPKH / P2PKH / P2SH-P2WPKH**: iterates `bip32_derivations`, but only after verifying the
-///   pubkey against the funding script — a wrong pubkey here produces a share the receiver can
-///   never match.
+/// - **P2WPKH / P2PKH / P2SH-P2WPKH**: requests the `bip32_derivations` key the funding script
+///   commits to, as named by `Input::silent_payment_input`. Any other key would produce a share
+///   the receiver can never match.
 ///
 /// Returns `Ok(None)` for inputs that are not eligible or not owned by `keys`.
 fn resolve_owned_eligible_key<C, K>(
@@ -915,7 +790,7 @@ where
 
     if spk.is_p2tr() {
         // Exception (BIP-352 §3): a script-path-only NUMS output has no key to contribute.
-        if is_nums_script_path_only(input, spk) {
+        if input.silent_payment_input(vin)? == SilentPaymentInput::Ineligible {
             return Ok(None);
         }
         let output_xonly = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..34])?;
@@ -924,20 +799,16 @@ where
             .filter(|sk| sk.x_only_public_key(secp).0 == output_xonly));
     }
 
-    // P2WPKH / P2PKH / P2SH-P2WPKH.
-    for (pk, key_source) in &input.bip32_derivations {
-        if !pubkey_matches_funding_script(pk, spk, input.redeem_script.as_ref()) {
-            continue;
-        }
-        let sk = match get(KeyRequest::Bip32(key_source.clone()))? {
-            Some(sk) => Some(sk),
-            None => get(KeyRequest::Pubkey(*pk))?,
-        };
-        if let Some(sk) = sk.filter(|sk| sk.public_key(secp) == pk.inner) {
-            return Ok(Some(sk));
-        }
-    }
-    Ok(None)
+    // P2WPKH / P2PKH / P2SH-P2WPKH: only the key the funding script commits to. An input
+    // rust-psbt cannot classify is not owned here; output derivation reports why.
+    let Ok(SilentPaymentInput::Eligible(Some(pk))) = input.silent_payment_input(vin) else {
+        return Ok(None);
+    };
+    let sk = match get(KeyRequest::Bip32(input.bip32_derivations[&pk].clone()))? {
+        Some(sk) => Some(sk),
+        None => get(KeyRequest::Pubkey(pk))?,
+    };
+    Ok(sk.filter(|sk| sk.public_key(secp) == pk.inner))
 }
 
 /// Apply `sp_tweak` to a candidate spend key and check it produces the prevout's
@@ -974,33 +845,6 @@ fn spend_key_candidates<C: Signing + Verification>(
         .filter_map(|p| output_key.public_key(p).combine(&negated_tweak_key).ok())
         .map(bitcoin::PublicKey::new)
         .collect()
-}
-
-/// Check that `pubkey` is the key committed by the funding scriptPubKey.
-fn pubkey_matches_funding_script(
-    pubkey: &bitcoin::PublicKey,
-    spk: &ScriptBuf,
-    redeem_script: Option<&ScriptBuf>,
-) -> bool {
-    if spk.is_p2wpkh() {
-        return pubkey
-            .wpubkey_hash()
-            .is_ok_and(|h| ScriptBuf::new_p2wpkh(&h) == *spk);
-    }
-    if spk.is_p2pkh() {
-        return pubkey.compressed && ScriptBuf::new_p2pkh(&pubkey.pubkey_hash()) == *spk;
-    }
-    if spk.is_p2sh() {
-        let Some(redeem) = redeem_script else {
-            return false;
-        };
-        return redeem.is_p2wpkh()
-            && ScriptBuf::new_p2sh(&redeem.script_hash()) == *spk
-            && pubkey
-                .wpubkey_hash()
-                .is_ok_and(|h| ScriptBuf::new_p2wpkh(&h) == *redeem);
-    }
-    false
 }
 
 /// Convert a `rust_dleq` proof into the PSBT-serializable proof type.

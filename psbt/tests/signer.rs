@@ -30,7 +30,7 @@ use psbt::signer::{
 };
 use psbt_v2::{
     Constructor, Creator, Extractor, Finalizer, Input, InputsOnlyModifiable, Output, Psbt,
-    SignError, Signer, SpV0Info,
+    SignError, Signer, SilentPaymentSignerError, SpV0Info,
 };
 use secp256k1::{Message, Parity, PublicKey, Scalar, Secp256k1, SecretKey, rand};
 use silentpayments::receiving::{Label, Receiver};
@@ -752,7 +752,12 @@ fn test_extract_p2sh_missing_redeem_script_errors() {
 
     let result = extract_eligible_input_pubkey(&input, 3);
     assert!(
-        matches!(result, Err(SpSignerError::MissingRedeemScript { vin: 3 })),
+        matches!(
+            result,
+            Err(SpSignerError::Eligibility(
+                SilentPaymentSignerError::MissingRedeemScript { input: 3 }
+            ))
+        ),
         "got {result:?}"
     );
 }
@@ -778,7 +783,12 @@ fn test_extract_p2sh_mismatched_redeem_script_errors() {
 
     let result = extract_eligible_input_pubkey(&input, 2);
     assert!(
-        matches!(result, Err(SpSignerError::RedeemScriptMismatch { vin: 2 })),
+        matches!(
+            result,
+            Err(SpSignerError::Eligibility(
+                SilentPaymentSignerError::RedeemScriptMismatch { input: 2 }
+            ))
+        ),
         "got {result:?}"
     );
 }
@@ -1234,7 +1244,12 @@ fn test_derive_rejects_p2sh_cosigner_without_redeem_script() {
 
     let result = psbt.derive_sp_output_scripts(&secp);
     assert!(
-        matches!(result, Err(SpSignerError::MissingRedeemScript { vin: 1 })),
+        matches!(
+            result,
+            Err(SpSignerError::Eligibility(
+                SilentPaymentSignerError::MissingRedeemScript { input: 1 }
+            ))
+        ),
         "got {result:?}"
     );
 }
@@ -1271,7 +1286,12 @@ fn test_derive_rejects_p2sh_cosigner_with_mismatched_redeem_script() {
 
     let result = psbt.derive_sp_output_scripts(&secp);
     assert!(
-        matches!(result, Err(SpSignerError::RedeemScriptMismatch { vin: 1 })),
+        matches!(
+            result,
+            Err(SpSignerError::Eligibility(
+                SilentPaymentSignerError::RedeemScriptMismatch { input: 1 }
+            ))
+        ),
         "got {result:?}"
     );
 }
