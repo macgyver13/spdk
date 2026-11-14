@@ -62,7 +62,7 @@ fn decode_psbt_base64(base64: &str) -> Vec<u8> {
 
 fn parse_psbt(base64: &str) -> Result<Psbt, psbt_v2::DeserializeError> {
     let bytes = decode_psbt_base64(base64);
-    Psbt::deserialize(&bytes)
+    Psbt::deserialize_unresolved(&bytes)
 }
 
 fn derive_outputs(psbt: &Psbt) -> Result<Psbt, String> {
@@ -70,7 +70,11 @@ fn derive_outputs(psbt: &Psbt) -> Result<Psbt, String> {
     let scripts = psbt
         .derive_sp_output_scripts(&secp)
         .map_err(|e| format!("derive_sp_output_scripts failed: {e}"))?;
-    let mut signer = Signer::new(psbt.clone()).map_err(|e| format!("Signer::new failed: {e}"))?;
+    let mut signer = Signer::new(
+        psbt.clone()
+            .try_resolve()
+            .map_err(|e| format!("lock time resolution failed: {e}"))?,
+    );
     signer
         .commit_silent_payment_outputs(scripts)
         .map_err(|e| format!("commit_silent_payment_outputs failed: {e}"))?;
@@ -235,9 +239,12 @@ fn test_bip375_extractor_verifies_sp_output_scripts() {
     {
         let psbt =
             parse_psbt(&vector.psbt).expect("valid vector must deserialize through rust-psbt");
-        let finalized = match Finalizer::new(psbt)
+        let finalized = match psbt
+            .try_resolve()
             .map_err(|e| format!("{e:?}"))
+            .and_then(|psbt| Finalizer::new(psbt).map_err(|e| format!("{e:?}")))
             .and_then(|finalizer| finalizer.finalize(&secp).map_err(|e| format!("{e:?}")))
+            .map(|finalized| finalized.psbt())
         {
             Ok(finalized) => finalized,
             Err(e) => {

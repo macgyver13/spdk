@@ -9,7 +9,7 @@ use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::{
     Amount, CompressedPublicKey, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxOut,
 };
-use psbt::extractor::SpExtractorExt as _;
+use psbt::extractor::{MAX_FEE_RATE, SpExtractorExt as _};
 use psbt::signer::{ShareMode, SpOutputVerifier, SpSignerExt as _};
 use psbt_v2::{
     Constructor, Extractor, Finalizer, Input, Modifiable, Output, Psbt, Signer, SpV0Info,
@@ -140,7 +140,7 @@ impl SpClient {
         let mut constructor = Constructor::<Modifiable>::default();
         for outpoint in selected_outpoints.iter() {
             if let Some(output) = available_utxos.get(outpoint) {
-                constructor = constructor.input(input_for_utxo(spend_pubkey, outpoint, output));
+                constructor = constructor.input(input_for_utxo(spend_pubkey, outpoint, output))?;
             } else {
                 return Err(Error::msg(format!("{outpoint} isn't part of this wallet")));
             }
@@ -148,7 +148,7 @@ impl SpClient {
         for recipient in recipients {
             constructor = constructor.output(output_for_recipient(recipient, network)?)?;
         }
-        Ok(constructor.no_more_inputs().no_more_outputs().psbt()?)
+        Ok(constructor.no_more_inputs().no_more_outputs().psbt())
     }
 
     /// Builds an unsigned silent-payment PSBT from a payment [`CoinSelectProposal`].
@@ -276,7 +276,7 @@ impl SpClient {
             psbt.add_ecdh_shares(&secp, &mut rng, &spend_sk, ShareMode::Global)?;
         }
         let scripts = psbt.derive_sp_output_scripts(&secp)?;
-        let mut signer = Signer::new(psbt)?;
+        let mut signer = Signer::new(psbt.try_resolve()?);
         signer.commit_silent_payment_outputs(scripts)?;
         Ok(signer.psbt())
     }
@@ -306,7 +306,7 @@ impl SpClient {
         let spend_sk = self.try_secret_spend_key()?;
         let secp = Secp256k1::new();
         let input_count = psbt.inputs.len();
-        let mut signer = Signer::new(psbt)?;
+        let mut signer = Signer::new(psbt.try_resolve()?);
         // Every wallet input is a BIP-376 spend. The default Taproot sighash commits to
         // every prevout, so the inputs have to be validated as one set.
         let signed_inputs: Vec<usize> = (0..input_count).collect();
@@ -330,7 +330,7 @@ impl SpClient {
                     })
                     .collect()
             })??;
-        Ok(signer.apply(sigs)?)
+        Ok(signer.apply(sigs)?.psbt())
     }
 
     /// Builds each input's final scriptSig and witness from its signatures.
@@ -340,7 +340,7 @@ impl SpClient {
     /// those keys from the witness.
     pub fn finalize_inputs(&self, psbt: Psbt) -> Result<Psbt> {
         let secp = Secp256k1::new();
-        Ok(Finalizer::new(psbt)?.finalize(&secp)?)
+        Ok(Finalizer::new(psbt.try_resolve()?)?.finalize(&secp)?.psbt())
     }
 
     /// Recomputes silent-payment output scripts from the finalized inputs and
@@ -355,8 +355,10 @@ impl SpClient {
     }
 
     /// Extracts the transaction. Does not repeat [`Self::verify_sp_output_scripts`].
+    ///
+    /// Fails if the fee rate exceeds [`psbt::extractor::MAX_FEE_RATE`].
     pub fn extract_transaction(&self, psbt: Psbt) -> Result<Transaction> {
-        Ok(Extractor::new(psbt)?.extract_tx()?)
+        Ok(Extractor::new(psbt.try_resolve()?)?.extract_tx_with_fee_limit(MAX_FEE_RATE)?)
     }
 }
 
