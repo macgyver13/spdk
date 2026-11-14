@@ -652,6 +652,45 @@ fn test_extract_p2tr_nums_h_internal_key_returns_none() {
     );
 }
 
+/// A finalized P2TR input whose script-path witness proves a leaf under NUMS_H must return
+/// `Ok(None)`, with no taproot PSBT fields left to read the claim from. A witness that claims
+/// NUMS_H without committing to the prevout is still eligible.
+#[test]
+fn test_extract_p2tr_nums_h_final_witness_returns_none() {
+    let secp = secp();
+    let nums = XOnlyPublicKey::from_slice(&NUMS_H).unwrap();
+    let leaf = ScriptBuf::from_bytes(vec![0x51]);
+    let spend_info = bitcoin::taproot::TaprootBuilder::new()
+        .add_leaf(0, leaf.clone())
+        .unwrap()
+        .finalize(&secp, nums)
+        .unwrap();
+    let control_block = spend_info
+        .control_block(&(leaf.clone(), bitcoin::taproot::LeafVersion::TapScript))
+        .unwrap();
+    let witness = bitcoin::Witness::from_slice(&[leaf.to_bytes(), control_block.serialize()]);
+
+    let mut input = Input::new(&outpoint(0));
+    input.witness_utxo = Some(TxOut {
+        value: Amount::from_sat(1_000),
+        script_pubkey: ScriptBuf::new_p2tr_tweaked(spend_info.output_key()),
+    });
+    input.final_script_witness = Some(witness.clone());
+    assert!(
+        extract_eligible_input_pubkey(&input, 0).unwrap().is_none(),
+        "a finalized NUMS_H script-path spend must be non-contributing"
+    );
+
+    input.witness_utxo = Some(TxOut {
+        value: Amount::from_sat(1_000),
+        script_pubkey: p2tr_script(&secp, &sk(1)),
+    });
+    assert!(
+        extract_eligible_input_pubkey(&input, 0).unwrap().is_some(),
+        "a NUMS_H control block that does not commit to the prevout must stay eligible"
+    );
+}
+
 /// An input whose `witness_utxo` has a non-eligible scriptPubKey must return `Ok(None)`.
 #[test]
 fn test_extract_non_eligible_script_returns_none() {

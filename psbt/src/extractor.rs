@@ -9,12 +9,13 @@
 
 use std::fmt;
 
-use bitcoin::{FeeRate, Transaction};
+use bitcoin::taproot::ControlBlock;
+use bitcoin::{FeeRate, Transaction, XOnlyPublicKey};
 use psbt_v2::{DetermineLockTimeError, ExtractError, Extractor, Psbt};
 use secp256k1::{Secp256k1, Signing, Verification};
 use silentpayments::TransactionInputs;
-use silentpayments::utils::OutPoint as SpOutPoint;
 use silentpayments::utils::receiving::get_pubkey_from_input;
+use silentpayments::utils::{NUMS_H, OutPoint as SpOutPoint};
 
 use super::signer::{SpSignerError, derive_sp_output_scripts_from_inputs, funding_output};
 
@@ -35,6 +36,9 @@ pub enum SpExtractorError {
     Derive(SpSignerError),
     /// A silent payment output does not match the script derived from the ECDH shares.
     OutputScriptMismatch { index: usize },
+    /// A finalized script-path witness claims the NUMS_H internal key, but its control block
+    /// does not commit to the prevout.
+    NumsControlBlockMismatch { vin: usize },
     /// The PSBT's lock time could not be resolved.
     LockTime(DetermineLockTimeError),
     /// rust-psbt refused to extract the transaction.
@@ -53,6 +57,10 @@ impl fmt::Display for SpExtractorError {
                 f,
                 "silent payment output {index} does not match the script derived from the ECDH shares"
             ),
+            E::NumsControlBlockMismatch { vin } => write!(
+                f,
+                "input {vin}: NUMS control block does not commit to the prevout"
+            ),
             E::LockTime(e) => write!(f, "cannot resolve the lock time: {e}"),
             E::Extractor(e) => write!(f, "cannot extract: {e}"),
         }
@@ -67,7 +75,7 @@ impl std::error::Error for SpExtractorError {
             E::Derive(e) => Some(e),
             E::LockTime(e) => Some(e),
             E::Extractor(e) => Some(e),
-            E::OutputScriptMismatch { .. } => None,
+            E::OutputScriptMismatch { .. } | E::NumsControlBlockMismatch { .. } => None,
         }
     }
 }
@@ -84,6 +92,10 @@ pub trait SpExtractorExt {
     ///
     /// The Input Finalizer clears the fields the Signer reads input public keys from, so they
     /// are recovered from the final scriptSig and witness, as a BIP-352 receiver does.
+    ///
+    /// A receiver skips a script-path input whose control block has the NUMS_H internal key
+    /// (BIP-352). The control block is only trusted once it proves its leaf against the
+    /// prevout's output key; one that does not is an error.
     fn verify_sp_output_scripts<C>(&self, secp: &Secp256k1<C>) -> Result<(), SpExtractorError>
     where
         C: Signing + Verification;
@@ -123,6 +135,32 @@ impl SpExtractorExt for Psbt {
                 .as_ref()
                 .map(|script| script.as_bytes())
                 .unwrap_or_default();
+            let nums_control_block = input
+                .final_script_witness
+                .as_ref()
+                .filter(|_| spk.is_p2tr())
+                .and_then(|witness| {
+                    Some((
+                        witness.taproot_leaf_script()?,
+                        witness.taproot_control_block()?,
+                    ))
+                })
+                .filter(|(_, control_block)| control_block.get(1..33) == Some(&NUMS_H[..]));
+            if let Some((leaf_script, control_block)) = nums_control_block {
+                let committed = ControlBlock::decode(control_block)
+                    .ok()
+                    .zip(XOnlyPublicKey::from_slice(&spk.as_bytes()[2..]).ok())
+                    .is_some_and(|(control_block, output_key)| {
+                        control_block.verify_taproot_commitment(
+                            secp,
+                            output_key,
+                            leaf_script.script,
+                        )
+                    });
+                if !committed {
+                    return Err(SpExtractorError::NumsControlBlockMismatch { vin });
+                }
+            }
             let witness = input
                 .final_script_witness
                 .as_ref()

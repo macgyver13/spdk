@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use bitcoin::key::TweakedPublicKey;
+use bitcoin::taproot::ControlBlock;
 use bitcoin::{CompressedPublicKey, ScriptBuf, XOnlyPublicKey};
 use psbt_v2::{FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentVerifier, SpV0Info};
 use secp256k1::rand::{CryptoRng, RngCore};
@@ -683,8 +684,8 @@ fn collect_sp_v0_keys(psbt: &Psbt) -> Vec<(usize, SpV0Info)> {
 ///   for ECDH is the output key itself, which is `B_spend + tweak·G` by construction. Reading it
 ///   from the prevout instead of a separately declared field is what makes a wrong or malicious
 ///   `sp_tweak` fail closed at key-resolution time.
-/// - **P2TR without `sp_tweak`**: a NUMS_H `tap_internal_key` is skipped only when
-///   `tap_merkle_root` retweaks that key to the funding scriptPubKey (BIP-352 §3). A NUMS claim
+/// - **P2TR without `sp_tweak`**: a NUMS_H internal key is skipped only when the prevout commits
+///   to it, through `tap_merkle_root` or a `tap_scripts` control block (BIP-352 §3). A NUMS claim
 ///   that does not reproduce the prevout is still eligible. SP inputs (`sp_tweak` set) always have
 ///   a key path, so the exception does not apply to them.
 /// - **P2WPKH / P2PKH**: reads from `bip32_derivations`. Only a compressed key is returned: a
@@ -741,10 +742,10 @@ pub fn extract_eligible_input_pubkey(
 
 /// Whether BIP-352 expects this input to contribute to the ECDH aggregation: an
 /// eligible script, excluding the NUMS_H script-path-only exception (§3). The
-/// exception applies only when `tap_internal_key` is NUMS_H and `tap_merkle_root`
-/// retweaks it to the funding scriptPubKey — an unauthenticated NUMS claim does
-/// not. It also does not apply to SP inputs (`sp_tweak` set): they always have a
-/// key path.
+/// exception applies only when a NUMS_H internal key, from `tap_internal_key` and
+/// `tap_merkle_root` or from a `tap_scripts` control block, retweaks to the funding
+/// scriptPubKey. An unauthenticated NUMS claim does not. It also does not apply to SP
+/// inputs (`sp_tweak` set): they always have a key path.
 ///
 /// P2SH contributes only as P2SH-P2WPKH, which is only knowable from the redeem
 /// script. A P2SH input without `redeem_script` is an error: the signer needs the
@@ -786,21 +787,49 @@ fn is_ecdh_contributing(input: &Input, vin: usize) -> Result<bool, SpSignerError
 
 /// BIP-352 §3 script-path-only exception.
 ///
-/// `tap_internal_key` and `tap_merkle_root` are not committed to by the prevout, so a
-/// NUMS claim counts only when tweaking NUMS_H by that merkle root reproduces
-/// `script_pubkey`.
+/// The PSBT's taproot fields are not committed to by the prevout, so a NUMS claim counts
+/// only when it reproduces `script_pubkey`: either tweaking a NUMS_H `tap_internal_key` by
+/// `tap_merkle_root`, or a control block with a NUMS_H internal key that proves its leaf
+/// against the output key. The control block comes from `tap_scripts`, or from a
+/// script-path `final_script_witness` once the input is finalized.
 fn is_nums_script_path_only(input: &Input, script_pubkey: &bitcoin::ScriptBuf) -> bool {
-    let Some(internal_key) = input.tap_internal_key else {
-        return false;
-    };
-    if internal_key.serialize() != NUMS_H {
-        return false;
-    }
-    let Some(merkle_root) = input.tap_merkle_root else {
-        return false;
-    };
     let secp = Secp256k1::verification_only();
-    bitcoin::ScriptBuf::new_p2tr(&secp, internal_key, Some(merkle_root)) == *script_pubkey
+    let is_nums = |key: &XOnlyPublicKey| key.serialize() == NUMS_H;
+
+    if let (Some(internal_key), Some(merkle_root)) = (input.tap_internal_key, input.tap_merkle_root)
+    {
+        if is_nums(&internal_key)
+            && bitcoin::ScriptBuf::new_p2tr(&secp, internal_key, Some(merkle_root))
+                == *script_pubkey
+        {
+            return true;
+        }
+    }
+
+    let Ok(output_key) = XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..]) else {
+        return false;
+    };
+    let commits = |control_block: &ControlBlock, leaf_script: &bitcoin::Script| {
+        is_nums(&control_block.internal_key)
+            && control_block.verify_taproot_commitment(&secp, output_key, leaf_script)
+    };
+    if input
+        .tap_scripts
+        .iter()
+        .any(|(control_block, (leaf_script, _))| commits(control_block, leaf_script))
+    {
+        return true;
+    }
+
+    input
+        .final_script_witness
+        .as_ref()
+        .and_then(|witness| {
+            let leaf_script = witness.taproot_leaf_script()?;
+            let control_block = ControlBlock::decode(witness.taproot_control_block()?).ok()?;
+            Some((leaf_script, control_block))
+        })
+        .is_some_and(|(leaf_script, control_block)| commits(&control_block, leaf_script.script))
 }
 
 /// Resolve the private key for an eligible input owned by `keys`.
