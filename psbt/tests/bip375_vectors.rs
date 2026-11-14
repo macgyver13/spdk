@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine as _};
 use psbt::extractor::{SpExtractorError, SpExtractorExt};
 use psbt::signer::SpSignerExt;
-use psbt_v2::{Finalizer, Psbt, Signer, SilentPaymentState};
+use psbt_v2::{Finalizer, Psbt, SilentPaymentState};
 use secp256k1::Secp256k1;
 use serde::Deserialize;
 
@@ -67,15 +67,9 @@ fn derive_outputs(psbt: &Psbt) -> Result<Psbt, String> {
     let scripts = psbt
         .derive_sp_output_scripts(&secp)
         .map_err(|e| format!("derive_sp_output_scripts failed: {e}"))?;
-    let mut signer = Signer::new(
-        psbt.clone()
-            .try_resolve()
-            .map_err(|e| format!("lock time resolution failed: {e}"))?,
-    );
-    signer
+    psbt.clone()
         .commit_silent_payment_outputs(scripts)
-        .map_err(|e| format!("commit_silent_payment_outputs failed: {e}"))?;
-    Ok(signer.psbt())
+        .map_err(|e| format!("commit_silent_payment_outputs failed: {e}"))
 }
 
 fn has_unsigned_inputs(psbt: &Psbt) -> bool {

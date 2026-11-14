@@ -9,10 +9,10 @@ use bitcoin::secp256k1::{PublicKey, Secp256k1};
 use bitcoin::{
     Amount, CompressedPublicKey, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxOut,
 };
-use psbt::extractor::{MAX_FEE_RATE, SpExtractorExt as _};
+use psbt::extractor::SpExtractorExt as _;
 use psbt::signer::{ShareMode, SpOutputVerifier, SpSignerExt as _};
 use psbt_v2::{
-    Constructor, Extractor, Finalizer, Input, Modifiable, Output, Psbt, Signer, SpV0Info,
+    Constructor, Finalizer, Input, Modifiable, Output, Psbt, Signer, SilentPaymentState, SpV0Info,
 };
 use silentpayments::Network as SpNetwork;
 use spdk_core::scanner::DiscoveredOutput;
@@ -78,36 +78,6 @@ pub fn propose_drain_selection(
         amount: Amount::ZERO,
     };
     select_all_utxos_for_fee_rate(&utxos, &[placeholder], fee_rate)
-}
-
-enum SpOutputScripts {
-    None,
-    Pending,
-    Committed,
-}
-
-fn sp_output_scripts(psbt: &Psbt) -> Result<SpOutputScripts> {
-    let mut pending = false;
-    let mut committed = false;
-    for output in psbt
-        .outputs
-        .iter()
-        .filter(|output| output.sp_v0_info.is_some())
-    {
-        if output.script_pubkey.is_empty() {
-            pending = true;
-        } else {
-            committed = true;
-        }
-    }
-    match (pending, committed) {
-        (true, true) => Err(Error::msg(
-            "silent payment outputs are only partially derived",
-        )),
-        (false, false) => Ok(SpOutputScripts::None),
-        (true, false) => Ok(SpOutputScripts::Pending),
-        (false, true) => Ok(SpOutputScripts::Committed),
-    }
 }
 
 impl SpClient {
@@ -256,12 +226,10 @@ impl SpClient {
     /// Scripts that are already set are not checked here. Use
     /// [`Self::verify_committed_sp_outputs`].
     pub fn commit_sp_outputs(&self, mut psbt: Psbt) -> Result<Psbt> {
-        match sp_output_scripts(&psbt)? {
-            SpOutputScripts::None => return Ok(psbt),
-            SpOutputScripts::Committed => {
-                return Err(Error::msg("silent payment outputs are already derived"));
-            }
-            SpOutputScripts::Pending => {}
+        match psbt.silent_payment_signer_checks()? {
+            SilentPaymentState::NotApplicable => return Ok(psbt),
+            SilentPaymentState::Incomplete => {}
+            _ => return Err(Error::msg("silent payment outputs are already derived")),
         }
 
         let secp = Secp256k1::new();
@@ -276,9 +244,7 @@ impl SpClient {
             psbt.add_ecdh_shares(&secp, &mut rng, &spend_sk, ShareMode::Global)?;
         }
         let scripts = psbt.derive_sp_output_scripts(&secp)?;
-        let mut signer = Signer::new(psbt.try_resolve()?);
-        signer.commit_silent_payment_outputs(scripts)?;
-        Ok(signer.psbt())
+        Ok(psbt.commit_silent_payment_outputs(scripts)?)
     }
 
     /// Checks silent-payment scripts that are already set. Does not write them.
@@ -287,10 +253,12 @@ impl SpClient {
     /// rejected: [`Self::commit_sp_outputs`] has to run first. This wallet signs
     /// every input, so that is the set passed to the check.
     pub fn verify_committed_sp_outputs(&self, psbt: &Psbt) -> Result<()> {
-        match sp_output_scripts(psbt)? {
-            SpOutputScripts::None => Ok(()),
-            SpOutputScripts::Pending => Err(Error::msg("silent payment outputs are not derived")),
-            SpOutputScripts::Committed => {
+        match psbt.silent_payment_signer_checks()? {
+            SilentPaymentState::NotApplicable => Ok(()),
+            SilentPaymentState::Incomplete => {
+                Err(Error::msg("silent payment outputs are not derived"))
+            }
+            _ => {
                 let secp = Secp256k1::new();
                 let signed_inputs: Vec<usize> = (0..psbt.inputs.len()).collect();
                 Ok(psbt.verify_before_signing(&secp, &signed_inputs)?)
@@ -306,30 +274,30 @@ impl SpClient {
         let spend_sk = self.try_secret_spend_key()?;
         let secp = Secp256k1::new();
         let input_count = psbt.inputs.len();
-        let mut signer = Signer::new(psbt.try_resolve()?);
         // Every wallet input is a BIP-376 spend. The default Taproot sighash commits to
         // every prevout, so the inputs have to be validated as one set.
         let signed_inputs: Vec<usize> = (0..input_count).collect();
         let verifier = SpOutputVerifier { secp: &secp };
-        let sigs = signer
-            .session(&verifier, &signed_inputs, |mut session| -> Result<Vec<_>> {
-                let inputs = session.signable_inputs().map_err(|errors| {
-                    Error::msg(
-                        errors
-                            .iter()
-                            .map(|(index, error)| format!("input {index}: {error}"))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                })?;
-                (0..input_count)
-                    .map(|index| {
-                        session
-                            .get_silent_payment_sigs(&inputs, index, &spend_sk, &secp)
-                            .map_err(Error::from)
-                    })
-                    .collect()
-            })??;
+        let mut signer =
+            Signer::new_silent_payments(psbt.try_resolve()?, &verifier, &signed_inputs)?;
+        let sigs = signer.session(|mut session| -> Result<Vec<_>> {
+            let inputs = session.signable_inputs().map_err(|errors| {
+                Error::msg(
+                    errors
+                        .iter()
+                        .map(|(index, error)| format!("input {index}: {error}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            })?;
+            (0..input_count)
+                .map(|index| {
+                    session
+                        .get_silent_payment_sigs(&inputs, index, &spend_sk, &secp)
+                        .map_err(Error::from)
+                })
+                .collect()
+        })?;
         Ok(signer.apply(sigs)?.psbt())
     }
 
@@ -340,7 +308,18 @@ impl SpClient {
     /// those keys from the witness.
     pub fn finalize_inputs(&self, psbt: Psbt) -> Result<Psbt> {
         let secp = Secp256k1::new();
-        Ok(Finalizer::new(psbt.try_resolve()?)?.finalize(&secp)?.psbt())
+        let finalized = Finalizer::new(psbt.try_resolve()?)?
+            .finalize(&secp)
+            .map_err(|errors| {
+                Error::msg(
+                    errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            })?;
+        Ok(finalized.psbt())
     }
 
     /// Recomputes silent-payment output scripts from the finalized inputs and
@@ -354,11 +333,12 @@ impl SpClient {
         Ok(psbt.verify_sp_output_scripts(&secp)?)
     }
 
-    /// Extracts the transaction. Does not repeat [`Self::verify_sp_output_scripts`].
+    /// Runs [`Self::verify_sp_output_scripts`], then extracts the transaction.
     ///
     /// Fails if the fee rate exceeds [`psbt::extractor::MAX_FEE_RATE`].
     pub fn extract_transaction(&self, psbt: Psbt) -> Result<Transaction> {
-        Ok(Extractor::new(psbt.try_resolve()?)?.extract_tx_with_fee_limit(MAX_FEE_RATE)?)
+        let secp = Secp256k1::new();
+        Ok(psbt.extract_tx(&secp)?)
     }
 }
 

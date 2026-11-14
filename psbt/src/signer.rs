@@ -9,12 +9,12 @@
 //! - **SP output script derivation** ([`SpSignerExt::derive_sp_output_scripts`]): the BIP-352
 //!   derivation that upstream's `commit_silent_payment_outputs` explicitly leaves to the caller.
 //!
-//! Signing itself is *not* re-implemented here: open an upstream `Signer::session`,
-//! produce signatures with `SigningSession::get_input_sigs` (ECDSA and plain taproot
-//! key spends) or `SigningSession::get_silent_payment_sigs` (BIP-376 inputs), then
-//! write them with `Signer::apply`. Call [`SpSignerExt::verify_before_signing`] on the
-//! PSBT first: upstream signing does not check that the output scripts follow from the
-//! shares.
+//! Signing itself is *not* re-implemented here: create an upstream
+//! `Signer::new_silent_payments` with [`SpOutputVerifier`], open `Signer::session`, produce
+//! signatures with `SigningSession::get_input_sigs` (ECDSA and plain taproot key spends) or
+//! `SigningSession::get_silent_payment_sigs` (BIP-376 inputs), then write them with
+//! `Signer::apply`. [`SpOutputVerifier`] runs [`SpSignerExt::verify_before_signing`] before the
+//! `Signer` is created.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,7 +22,9 @@ use std::fmt;
 use bitcoin::key::TweakedPublicKey;
 use bitcoin::taproot::ControlBlock;
 use bitcoin::{CompressedPublicKey, ScriptBuf, XOnlyPublicKey};
-use psbt_v2::{FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentVerifier, SpV0Info};
+use psbt_v2::{
+    FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentSignerVerifier, SpV0Info,
+};
 use secp256k1::rand::{CryptoRng, RngCore};
 use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, SecretKey, Signing, Verification};
 use silentpayments::sending::generate_recipient_pubkeys;
@@ -240,7 +242,7 @@ pub trait SpSignerExt {
 
     /// BIP-375 signer gate: checks that the silent payment output scripts can be signed.
     ///
-    /// Must run on the exact PSBT passed to `Signer::new`. Upstream signing only checks that the
+    /// Must run on the exact PSBT passed to `Signer::new_silent_payments`. Upstream signing only checks that the
     /// scripts are set, not that they follow from the shares.
     ///
     /// `signed_vins` are the inputs about to be signed. The other signers' funding outputs are
@@ -417,7 +419,8 @@ impl SpSignerExt for Psbt {
         }
 
         // The BIP-352 input set, exactly as the receiver rebuilds it.
-        let mut transaction_inputs = TransactionInputs::with_capacity(self.global.input_count.into());
+        let mut transaction_inputs =
+            TransactionInputs::with_capacity(self.global.input_count.into());
         for (vin, input) in self.inputs.iter().enumerate() {
             let outpoint = SpOutPoint::from_txid_and_vout(
                 &input.previous_txid.to_string(),
@@ -476,14 +479,14 @@ impl SpSignerExt for Psbt {
     }
 }
 
-/// [`SilentPaymentVerifier`] for [`psbt_v2::Signer::session`].
+/// [`SilentPaymentSignerVerifier`] for [`psbt_v2::Signer::new_silent_payments`].
 ///
 /// Runs [`SpSignerExt::verify_before_signing`] for the inputs the session will sign.
 pub struct SpOutputVerifier<'a, C: Signing + Verification> {
     pub secp: &'a Secp256k1<C>,
 }
 
-impl<C: Signing + Verification> SilentPaymentVerifier for SpOutputVerifier<'_, C> {
+impl<C: Signing + Verification> SilentPaymentSignerVerifier for SpOutputVerifier<'_, C> {
     type Error = SpSignerError;
 
     fn verify(&self, psbt: &Psbt, signed_inputs: &[usize]) -> Result<(), Self::Error> {

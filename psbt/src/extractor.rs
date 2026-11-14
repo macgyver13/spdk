@@ -4,14 +4,18 @@
 //! output scripts for silent payment codes and verify they are correct using the ECDH shares and
 //! DLEQ proofs, otherwise fail."
 //!
-//! `psbt_v2::Extractor` leaves that check to the caller, because it needs BIP-352 output
-//! derivation and BIP-374 proof verification. This role performs it before extracting.
+//! `psbt_v2::Extractor::new_silent_payments` takes that check from the caller as a
+//! `SilentPaymentExtractorVerifier`, because it needs BIP-352 output derivation and BIP-374 proof
+//! verification. This role supplies it.
 
 use std::fmt;
 
 use bitcoin::taproot::ControlBlock;
 use bitcoin::{FeeRate, Transaction, XOnlyPublicKey};
-use psbt_v2::{DetermineLockTimeError, ExtractError, Extractor, Psbt};
+use psbt_v2::{
+    DetermineLockTimeError, ExtractError, Extractor, NewSilentPaymentExtractorError, Psbt,
+    SilentPaymentExtractorVerifier,
+};
 use secp256k1::{Secp256k1, Signing, Verification};
 use silentpayments::TransactionInputs;
 use silentpayments::utils::receiving::get_pubkey_from_input;
@@ -43,6 +47,8 @@ pub enum SpExtractorError {
     LockTime(DetermineLockTimeError),
     /// rust-psbt refused to extract the transaction.
     Extractor(ExtractError),
+    /// `psbt_v2::Extractor::new_silent_payments` failed in a way this crate does not name.
+    NewExtractor(Box<NewSilentPaymentExtractorError<SpExtractorError>>),
 }
 
 impl fmt::Display for SpExtractorError {
@@ -63,6 +69,7 @@ impl fmt::Display for SpExtractorError {
             ),
             E::LockTime(e) => write!(f, "cannot resolve the lock time: {e}"),
             E::Extractor(e) => write!(f, "cannot extract: {e}"),
+            E::NewExtractor(e) => write!(f, "cannot extract: {e}"),
         }
     }
 }
@@ -75,6 +82,7 @@ impl std::error::Error for SpExtractorError {
             E::Derive(e) => Some(e),
             E::LockTime(e) => Some(e),
             E::Extractor(e) => Some(e),
+            E::NewExtractor(e) => Some(e),
             E::OutputScriptMismatch { .. } | E::NumsControlBlockMismatch { .. } => None,
         }
     }
@@ -185,10 +193,33 @@ impl SpExtractorExt for Psbt {
     where
         C: Signing + Verification,
     {
-        self.verify_sp_output_scripts(secp)?;
-        Extractor::new(self.try_resolve().map_err(SpExtractorError::LockTime)?)
-            .map_err(SpExtractorError::Extractor)?
-            .extract_tx_with_fee_limit(MAX_FEE_RATE)
-            .map_err(SpExtractorError::Extractor)
+        let verifier = SpExtractorVerifier { secp };
+        Extractor::new_silent_payments(
+            self.try_resolve().map_err(SpExtractorError::LockTime)?,
+            &verifier,
+        )
+        .map_err(|e| match e {
+            NewSilentPaymentExtractorError::Extract(e) => SpExtractorError::Extractor(e),
+            NewSilentPaymentExtractorError::Verifier(e) => e,
+            // `NewSilentPaymentExtractorError` is non-exhaustive.
+            e => SpExtractorError::NewExtractor(Box::new(e)),
+        })?
+        .extract_tx_with_fee_limit(MAX_FEE_RATE)
+        .map_err(SpExtractorError::Extractor)
+    }
+}
+
+/// [`SilentPaymentExtractorVerifier`] for [`psbt_v2::Extractor::new_silent_payments`].
+///
+/// Runs [`SpExtractorExt::verify_sp_output_scripts`].
+struct SpExtractorVerifier<'a, C: Signing + Verification> {
+    secp: &'a Secp256k1<C>,
+}
+
+impl<C: Signing + Verification> SilentPaymentExtractorVerifier for SpExtractorVerifier<'_, C> {
+    type Error = SpExtractorError;
+
+    fn verify(&self, psbt: &Psbt) -> Result<(), Self::Error> {
+        psbt.verify_sp_output_scripts(self.secp)
     }
 }

@@ -50,9 +50,7 @@ fn rng() -> rand::rngs::ThreadRng {
 
 fn commit_derived_outputs(psbt: &mut Psbt, secp: &Secp256k1<secp256k1::All>) {
     let scripts = psbt.derive_sp_output_scripts(secp).unwrap();
-    let mut signer = Signer::new(psbt.clone().try_resolve().unwrap());
-    signer.commit_silent_payment_outputs(scripts).unwrap();
-    *psbt = signer.psbt();
+    *psbt = psbt.clone().commit_silent_payment_outputs(scripts).unwrap();
 }
 
 fn sk(byte: u8) -> SecretKey {
@@ -264,18 +262,17 @@ fn sp_p2tr_input(
 
 /// Sign input 0 as a BIP-376 silent payment input and write the signature.
 fn sign_sp_input(psbt: Psbt, spend_sk: &SecretKey, secp: &Secp256k1<secp256k1::All>) -> Psbt {
-    let mut signer = Signer::new(psbt.try_resolve().unwrap());
     let verifier = SpOutputVerifier { secp };
-    let sigs = signer
-        .session(&verifier, &[0], |mut session| {
-            let inputs = session.signable_inputs().unwrap();
-            vec![
-                session
-                    .get_silent_payment_sigs(&inputs, 0, spend_sk, secp)
-                    .unwrap(),
-            ]
-        })
-        .unwrap();
+    let mut signer =
+        Signer::new_silent_payments(psbt.try_resolve().unwrap(), &verifier, &[0]).unwrap();
+    let sigs = signer.session(|mut session| {
+        let inputs = session.signable_inputs().unwrap();
+        vec![
+            session
+                .get_silent_payment_sigs(&inputs, 0, spend_sk, secp)
+                .unwrap(),
+        ]
+    });
     signer.apply(sigs).unwrap().psbt()
 }
 
@@ -907,7 +904,7 @@ fn test_sign_sp_inputs_produces_valid_taproot_sig() {
         version: psbt.global.tx_version,
         lock_time: psbt
             .global
-            .fallback_lock_time
+            .fallback_lock_time()
             .unwrap_or(bitcoin::absolute::LockTime::ZERO),
         input: psbt
             .inputs
@@ -1603,13 +1600,12 @@ fn test_session_rejects_signing_outside_declared_inputs() {
         (p2wpkh_input(&secp, outpoint(0), &alice_sk), &alice_sk),
         (p2wpkh_input(&secp, outpoint(1), &bob_sk), &bob_sk),
     );
-    let mut signer = Signer::new(psbt.try_resolve().unwrap());
     let verifier = SpOutputVerifier { secp: &secp };
-    let result = signer.session(&verifier, &[0], |session| {
-        session.signable_input(1).map(|_| ())
-    });
+    let mut signer =
+        Signer::new_silent_payments(psbt.try_resolve().unwrap(), &verifier, &[0]).unwrap();
+    let result = signer.session(|session| session.signable_input(1).map(|_| ()));
     assert!(
-        matches!(result, Ok(Err(SignError::NotInSignedInputs { index: 1 }))),
+        matches!(result, Err(SignError::NotInSignedInputs { index: 1 })),
         "got {result:?}"
     );
 }
