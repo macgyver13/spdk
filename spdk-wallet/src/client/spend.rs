@@ -308,7 +308,13 @@ impl SpClient {
     /// those keys from the witness.
     pub fn finalize_inputs(&self, psbt: Psbt) -> Result<Psbt> {
         let secp = Secp256k1::new();
-        Ok(Finalizer::new(psbt.try_resolve()?)?.finalize(&secp)?.psbt())
+        let finalized = Finalizer::new(psbt.try_resolve()?)?
+            .finalize(&secp)
+            .map_err(|errors| {
+                let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                Error::msg(format!("cannot finalize: {}", errors.join("; ")))
+            })?;
+        Ok(finalized.psbt())
     }
 
     /// Recomputes silent-payment output scripts from the finalized inputs and

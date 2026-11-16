@@ -11,7 +11,9 @@ use std::fmt;
 
 use bitcoin::taproot::ControlBlock;
 use bitcoin::{FeeRate, Transaction, XOnlyPublicKey};
-use psbt_v2::{DetermineLockTimeError, ExtractError, Extractor, Psbt};
+use psbt_v2::{
+    DetermineLockTimeError, ExtractError, Extractor, NewExtractorError, Psbt, SilentPaymentVerifier,
+};
 use secp256k1::{Secp256k1, Signing, Verification};
 use silentpayments::TransactionInputs;
 use silentpayments::utils::receiving::get_pubkey_from_input;
@@ -43,6 +45,8 @@ pub enum SpExtractorError {
     LockTime(DetermineLockTimeError),
     /// rust-psbt refused to extract the transaction.
     Extractor(ExtractError),
+    /// rust-psbt refused to create its `Extractor` for a reason this crate does not map.
+    NewExtractor(Box<NewExtractorError<SpExtractorError>>),
 }
 
 impl fmt::Display for SpExtractorError {
@@ -63,6 +67,7 @@ impl fmt::Display for SpExtractorError {
             ),
             E::LockTime(e) => write!(f, "cannot resolve the lock time: {e}"),
             E::Extractor(e) => write!(f, "cannot extract: {e}"),
+            E::NewExtractor(e) => write!(f, "cannot create the extractor: {e}"),
         }
     }
 }
@@ -75,6 +80,7 @@ impl std::error::Error for SpExtractorError {
             E::Derive(e) => Some(e),
             E::LockTime(e) => Some(e),
             E::Extractor(e) => Some(e),
+            E::NewExtractor(e) => Some(e),
             E::OutputScriptMismatch { .. } | E::NumsControlBlockMismatch { .. } => None,
         }
     }
@@ -185,10 +191,29 @@ impl SpExtractorExt for Psbt {
     where
         C: Signing + Verification,
     {
-        self.verify_sp_output_scripts(secp)?;
-        Extractor::new(self.try_resolve().map_err(SpExtractorError::LockTime)?)
-            .map_err(SpExtractorError::Extractor)?
+        let psbt = self.try_resolve().map_err(SpExtractorError::LockTime)?;
+        Extractor::new(psbt, &SpOutputScriptVerifier { secp })
+            .map_err(|e| match e {
+                NewExtractorError::Extract(e) => SpExtractorError::Extractor(e),
+                NewExtractorError::Verifier(e) => e,
+                e => SpExtractorError::NewExtractor(Box::new(e)),
+            })?
             .extract_tx_with_fee_limit(MAX_FEE_RATE)
             .map_err(SpExtractorError::Extractor)
+    }
+}
+
+/// [`SilentPaymentVerifier`] for [`psbt_v2::Extractor::new`].
+///
+/// Runs [`SpExtractorExt::verify_sp_output_scripts`].
+pub struct SpOutputScriptVerifier<'a, C: Signing + Verification> {
+    pub secp: &'a Secp256k1<C>,
+}
+
+impl<C: Signing + Verification> SilentPaymentVerifier for SpOutputScriptVerifier<'_, C> {
+    type Error = SpExtractorError;
+
+    fn verify(&self, psbt: &Psbt, _signed_inputs: &[usize]) -> Result<(), Self::Error> {
+        psbt.verify_sp_output_scripts(self.secp)
     }
 }

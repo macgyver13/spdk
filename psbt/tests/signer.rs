@@ -25,6 +25,7 @@ use bitcoin::{
     Amount, CompressedPublicKey, OutPoint, ScriptBuf, Sequence, Transaction, TxOut, Txid,
     XOnlyPublicKey,
 };
+use psbt::extractor::SpOutputScriptVerifier;
 use psbt::signer::{
     ShareMode, SpOutputVerifier, SpSignerError, SpSignerExt, extract_eligible_input_pubkey,
 };
@@ -915,7 +916,7 @@ fn test_sign_sp_inputs_produces_valid_taproot_sig() {
         version: psbt.global.tx_version,
         lock_time: psbt
             .global
-            .fallback_lock_time
+            .fallback_lock_time()
             .unwrap_or(bitcoin::absolute::LockTime::ZERO),
         input: psbt
             .inputs
@@ -1034,7 +1035,7 @@ fn test_sp_input_finalizes_without_tap_internal_key() {
         .expect("final witness set");
     assert_eq!(witness.to_vec(), vec![sig.to_vec()]);
 
-    let tx = Extractor::new(finalized.try_resolve().unwrap())
+    let tx = Extractor::new(finalized.try_resolve().unwrap(), &SpOutputScriptVerifier { secp: &secp })
         .expect("Transaction finalized")
         .extract_tx();
     assert_eq!(tx.input[0].witness.to_vec(), vec![sig.to_vec()]);
