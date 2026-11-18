@@ -138,6 +138,9 @@ impl SpExtractorExt for Psbt {
             let spk = &funding_output(input)
                 .map_err(SpSignerError::from)?
                 .script_pubkey;
+            // `get_pubkey_from_input` trusts the redeem script in the final scriptSig. A P2SH
+            // prevout that does not commit to it would let an eligible input pass as ineligible.
+            input.silent_payment_input(vin).map_err(SpSignerError::from)?;
             let script_sig = input
                 .final_script_sig
                 .as_ref()

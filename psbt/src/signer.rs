@@ -295,7 +295,12 @@ impl SpSignerExt for Psbt {
         // this point means the output scripts are already committed and adding
         // shares can only produce an inconsistent PSBT.
         for (vin, input) in self.inputs.iter().enumerate() {
-            if !input.partial_sigs.is_empty() || input.tap_key_sig.is_some() {
+            if !input.partial_sigs.is_empty()
+                || input.tap_key_sig.is_some()
+                || !input.tap_script_sigs.is_empty()
+                || input.final_script_sig.is_some()
+                || input.final_script_witness.is_some()
+            {
                 return Err(SpSignerError::AlreadySigned { vin });
             }
         }
@@ -787,8 +792,11 @@ where
     let Ok(SilentPaymentInput::Eligible(Some(pk))) = input.silent_payment_input(vin) else {
         return Ok(None);
     };
-    let sk = match get(KeyRequest::Bip32(input.bip32_derivations[&pk].clone()))? {
-        Some(sk) => Some(sk),
+    let sk = match input.bip32_derivations.get(&pk) {
+        Some(key_source) => match get(KeyRequest::Bip32(key_source.clone()))? {
+            Some(sk) => Some(sk),
+            None => get(KeyRequest::Pubkey(pk))?,
+        },
         None => get(KeyRequest::Pubkey(pk))?,
     };
     Ok(sk.filter(|sk| sk.public_key(secp) == pk.inner))
