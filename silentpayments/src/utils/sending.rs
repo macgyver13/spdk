@@ -9,7 +9,7 @@
 //! 4. Convert to a [`TransactionSharedSecret`](crate::TransactionSharedSecret), which applies the
 //!    BIP352 input hash, and pass to [`generate_recipient_pubkeys`](crate::sending::generate_recipient_pubkeys).
 
-use crate::utils::common::{NonEmptyArray, ecdh_multiply};
+use crate::utils::common::NonEmptyArray;
 use crate::{Error, Result};
 use rust_dleq::{DleqProof, generate_dleq_proof, verify_dleq_proof};
 use secp256k1::{PublicKey, Secp256k1, SecretKey, Signing, Verification};
@@ -72,8 +72,7 @@ impl PartialSenderEcdhShare {
         private_key: &NormalizedSecretKey,
         aux_rand: &[u8; 32],
     ) -> Result<Self> {
-        let shared_secret = ecdh_multiply(&recipient_scan_key, private_key.as_inner())?;
-        let proof = generate_dleq_proof(
+        let (proof, shared_secret) = generate_dleq_proof(
             secp,
             private_key.as_inner(),
             &recipient_scan_key,
@@ -125,10 +124,10 @@ impl PartialSenderEcdhShare {
     ) -> Result<()> {
         let is_valid = verify_dleq_proof(
             secp,
+            &self.dleq_proof,
             input_pubkey,
             &self.recipient_scan_key,
             &self.ecdh_shared_secret,
-            &self.dleq_proof,
             None,
         )
         .map_err(Error::from)?;
@@ -158,8 +157,8 @@ impl GlobalSenderEcdhShare {
         aux_rand: &[u8; 32],
     ) -> Result<Self> {
         let secret_key = summed_keys.sum_keys()?;
-        let shared_secret = ecdh_multiply(&recipient_scan_key, &secret_key)?;
-        let proof = generate_dleq_proof(secp, &secret_key, &recipient_scan_key, aux_rand, None)?;
+        let (proof, shared_secret) =
+            generate_dleq_proof(secp, &secret_key, &recipient_scan_key, aux_rand, None)?;
         Ok(Self {
             recipient_scan_key,
             ecdh_shared_secret: shared_secret,
@@ -188,10 +187,10 @@ impl GlobalSenderEcdhShare {
         let summed_input_pubkey = PublicKey::combine_keys(input_pubkeys.as_inner())?;
         let is_valid = verify_dleq_proof(
             secp,
+            &self.dleq_proof,
             &summed_input_pubkey,
             &self.recipient_scan_key,
             &self.ecdh_shared_secret,
-            &self.dleq_proof,
             None,
         )
         .map_err(Error::from)?;

@@ -52,7 +52,7 @@ psbt-v2 = { git = "https://gitea.bitcoin.ninja/sosthene/rust-psbt.git", rev = "e
 # Revisit when secp256k1 PR #1802 (or #1651) merges and rust-secp256k1 ships the
 # DLEQ module. Also watch bips#2262 (challenge `e` as scalar) — if it lands, both
 # the C and standalone impls plus the test vectors change.
-rust-dleq = { git = "https://github.com/Sosthene00/rust-dleq.git", rev = "097644a14d87c454e9bd9895de2e60992ff1ba93", default-features = false }
+rust-dleq = { git = "https://github.com/macgyver13/rust-dleq.git", rev = "612a37aecc9c1bda7c55f39967d508c5589a9f52", default-features = false }
 secp256k1 = { version = "0.29.0" }
 
 [workspace.package]
