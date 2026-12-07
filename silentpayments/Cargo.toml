@@ -49,5 +49,6 @@ name = "find_output"
 required-features = ["receiving"]
 
 [[test]]
+# `sending` already requires a DLEQ backend, so this runs on either.
 name = "vector_tests"
-required-features = ["receiving", "sending", "dleq-standalone"]
+required-features = ["receiving", "sending"]
