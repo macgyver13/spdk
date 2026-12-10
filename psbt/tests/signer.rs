@@ -8,8 +8,7 @@
 //!   4. Unit tests for `extract_eligible_input_pubkey` covering all declared script types.
 //!   5. Multi-signer `derive_sp_output_scripts` with mixed eligible/non-eligible inputs (regression
 //!      for the `is_partial` detection bug).
-//!   6. `SigningSession::get_silent_payment_sigs` produces a valid Schnorr signature over an SP
-//!      input.
+//!   6. `SigningSet::sign` produces a valid Schnorr signature over an SP input.
 //!   7. Receiver-verified end-to-end: the recipient can scan the derived SP outputs (single-signer
 //!      with an SP input, and two-party multi-signer aggregation).
 //!   8. Inputs the signer and the receiver disagree on: an uncompressed P2PKH key, and a non-P2TR
@@ -29,8 +28,8 @@ use psbt::signer::{
     ShareMode, SpOutputVerifier, SpSignerError, SpSignerExt, extract_eligible_input_pubkey,
 };
 use psbt_v2::{
-    Constructor, Creator, Extractor, Finalizer, Input, InputsOnlyModifiable, Output, Psbt,
-    SignError, Signer, SpV0Info,
+    Constructor, Creator, Extractor, Finalizer, FundingUtxoError, Input, InputsOnlyModifiable,
+    Output, Psbt, SignError, Signer, SpV0Info,
 };
 use secp256k1::{Message, Parity, PublicKey, Scalar, Secp256k1, SecretKey, rand};
 use silentpayments::receiving::{Label, Receiver};
@@ -50,9 +49,7 @@ fn rng() -> rand::rngs::ThreadRng {
 
 fn commit_derived_outputs(psbt: &mut Psbt, secp: &Secp256k1<secp256k1::All>) {
     let scripts = psbt.derive_sp_output_scripts(secp).unwrap();
-    let mut signer = Signer::new(psbt.clone().try_resolve().unwrap());
-    signer.commit_silent_payment_outputs(scripts).unwrap();
-    *psbt = signer.psbt();
+    *psbt = psbt.clone().commit_silent_payment_outputs(scripts).unwrap();
 }
 
 fn sk(byte: u8) -> SecretKey {
@@ -264,17 +261,12 @@ fn sp_p2tr_input(
 
 /// Sign input 0 as a BIP-376 silent payment input and write the signature.
 fn sign_sp_input(psbt: Psbt, spend_sk: &SecretKey, secp: &Secp256k1<secp256k1::All>) -> Psbt {
-    let mut signer = Signer::new(psbt.try_resolve().unwrap());
     let verifier = SpOutputVerifier { secp };
+    let signer = Signer::new_silent_payments(psbt.try_resolve().unwrap(), &verifier).unwrap();
     let sigs = signer
-        .session(&verifier, &[0], |mut session| {
-            let inputs = session.signable_inputs().unwrap();
-            vec![
-                session
-                    .get_silent_payment_sigs(&inputs, 0, spend_sk, secp)
-                    .unwrap(),
-            ]
-        })
+        .signing_set([0])
+        .unwrap()
+        .sign(spend_sk, secp)
         .unwrap();
     signer.apply(sigs).unwrap().psbt()
 }
@@ -289,7 +281,8 @@ fn transaction_inputs_for(psbt: &Psbt) -> TransactionInputs {
         )
         .unwrap();
         let spk = input
-            .funding_utxo_untrusted()
+            .witness_utxo
+            .as_ref()
             .unwrap()
             .script_pubkey
             .to_bytes();
@@ -868,7 +861,7 @@ fn test_sign_sp_inputs_produces_valid_taproot_sig() {
         version: psbt.global.tx_version,
         lock_time: psbt
             .global
-            .fallback_lock_time
+            .fallback_lock_time()
             .unwrap_or(bitcoin::absolute::LockTime::ZERO),
         input: psbt
             .inputs
@@ -1268,10 +1261,9 @@ fn committed_two_party_psbt(
 }
 
 /// Bob's P2WPKH funding output is only given as `witness_utxo`. Alice signs a SegWit v0 input,
-/// whose signature does not commit to Bob's script, so she must refuse. Bob vouches for his own
-/// input, so signing both is accepted.
+/// whose signature does not commit to Bob's script, so she must refuse.
 #[test]
-fn test_verify_before_signing_rejects_unverified_prevout() {
+fn test_signing_set_rejects_unverified_prevout() {
     let secp = secp();
     let alice_sk = sk(1);
     let bob_sk = sk(4);
@@ -1283,18 +1275,24 @@ fn test_verify_before_signing_rejects_unverified_prevout() {
         (bob, &bob_sk),
     );
 
-    let result = psbt.verify_before_signing(&secp, &[0]);
+    let verifier = SpOutputVerifier { secp: &secp };
+    let signer = Signer::new_silent_payments(psbt.try_resolve().unwrap(), &verifier).unwrap();
+    let result = signer.signing_set([0]).map(|_| ());
     assert!(
-        matches!(result, Err(SpSignerError::UnverifiedPrevout { vin: 1 })),
+        matches!(
+            result,
+            Err(SignError::FundingUtxo(
+                FundingUtxoError::MissingNonWitnessUtxo
+            ))
+        ),
         "got {result:?}"
     );
-    psbt.verify_before_signing(&secp, &[0, 1]).unwrap();
 }
 
 /// Same unverified funding output for Bob, but Alice signs a P2TR input: her signature commits to
 /// every prevout script, so a misreported script only invalidates it.
 #[test]
-fn test_verify_before_signing_accepts_unverified_prevout_when_signing_p2tr() {
+fn test_signing_set_accepts_unverified_prevout_when_signing_p2tr() {
     let secp = secp();
     let alice_sk = sk(1);
     let bob_sk = sk(4);
@@ -1309,7 +1307,9 @@ fn test_verify_before_signing_accepts_unverified_prevout_when_signing_p2tr() {
         (bob, &bob_sk),
     );
 
-    psbt.verify_before_signing(&secp, &[0]).unwrap();
+    let verifier = SpOutputVerifier { secp: &secp };
+    let signer = Signer::new_silent_payments(psbt.try_resolve().unwrap(), &verifier).unwrap();
+    signer.signing_set([0]).unwrap();
 }
 
 /// A PSBT that comes back with a silent payment output script that does not follow from the
@@ -1326,10 +1326,10 @@ fn test_verify_before_signing_rejects_tampered_output_script() {
     psbt.add_ecdh_shares(&secp, &mut rng(), &spend_sk, ShareMode::Global)
         .unwrap();
     commit_derived_outputs(&mut psbt, &secp);
-    psbt.verify_before_signing(&secp, &[0]).unwrap();
+    psbt.verify_before_signing(&secp).unwrap();
 
     psbt.outputs[0].script_pubkey = p2tr_script(&secp, &sk(9));
-    let result = psbt.verify_before_signing(&secp, &[0]);
+    let result = psbt.verify_before_signing(&secp);
     assert!(
         matches!(
             result,
@@ -1522,55 +1522,12 @@ fn test_verify_before_signing_rejects_empty_output_script() {
     commit_derived_outputs(&mut psbt, &secp);
     psbt.outputs[0].script_pubkey = ScriptBuf::new();
 
-    let result = psbt.verify_before_signing(&secp, &[0]);
+    let result = psbt.verify_before_signing(&secp);
     assert!(
         matches!(
             result,
             Err(SpSignerError::OutputScriptMismatch { index: 0 })
         ),
-        "got {result:?}"
-    );
-}
-
-/// A signed-input index past the end of the PSBT is rejected.
-#[test]
-fn test_verify_before_signing_rejects_out_of_range_index() {
-    let secp = secp();
-    let spend_sk = sk(1);
-    let scan_pk = pk(&secp, 2);
-    let spend_pk = pk(&secp, 3);
-
-    let mut psbt = new_psbt(vec![sp_output(&scan_pk, &spend_pk)], vec![outpoint(0)]);
-    psbt.inputs[0] = p2wpkh_input(&secp, outpoint(0), &spend_sk);
-    psbt.add_ecdh_shares(&secp, &mut rng(), &spend_sk, ShareMode::Global)
-        .unwrap();
-    commit_derived_outputs(&mut psbt, &secp);
-
-    let result = psbt.verify_before_signing(&secp, &[9]);
-    assert!(
-        matches!(result, Err(SpSignerError::MalformedInput { vin: 9, .. })),
-        "got {result:?}"
-    );
-}
-
-/// The session was opened for input 0 only. Minting a signable input 1 must fail.
-#[test]
-fn test_session_rejects_signing_outside_declared_inputs() {
-    let secp = secp();
-    let alice_sk = sk(1);
-    let bob_sk = sk(4);
-    let psbt = committed_two_party_psbt(
-        &secp,
-        (p2wpkh_input(&secp, outpoint(0), &alice_sk), &alice_sk),
-        (p2wpkh_input(&secp, outpoint(1), &bob_sk), &bob_sk),
-    );
-    let mut signer = Signer::new(psbt.try_resolve().unwrap());
-    let verifier = SpOutputVerifier { secp: &secp };
-    let result = signer.session(&verifier, &[0], |session| {
-        session.signable_input(1).map(|_| ())
-    });
-    assert!(
-        matches!(result, Ok(Err(SignError::NotInSignedInputs { index: 1 }))),
         "got {result:?}"
     );
 }

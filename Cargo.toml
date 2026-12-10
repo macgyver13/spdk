@@ -38,6 +38,8 @@ reqwest = { version = "0.12.4", features = [
   "rustls-tls",
   "gzip",
 ], default-features = false }
+# TODO: pin the macgyver/rust-psbt revision with the silent payment verifiers, signing sets and
+# Input::silent_payment_input once it is pushed. Until then this builds only with a local patch.
 psbt-v2 = { git = "https://gitea.bitcoin.ninja/macgyver/rust-psbt.git", rev = "c8ac7fcf047b3ba1d5268620d3b7e14b20c8348d", features = ["silent-payments", "miniscript"] }
 # DLEQ (BIP-374) backend decision (2026-09):
 # We use rust-dleq's pure-Rust `standalone` backend (the default in `silentpayments`

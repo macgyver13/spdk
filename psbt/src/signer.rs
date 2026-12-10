@@ -9,19 +9,20 @@
 //! - **SP output script derivation** ([`SpSignerExt::derive_sp_output_scripts`]): the BIP-352
 //!   derivation that upstream's `commit_silent_payment_outputs` explicitly leaves to the caller.
 //!
-//! Signing itself is *not* re-implemented here: open an upstream `Signer::session`,
-//! produce signatures with `SigningSession::get_input_sigs` (ECDSA and plain taproot
-//! key spends) or `SigningSession::get_silent_payment_sigs` (BIP-376 inputs), then
-//! write them with `Signer::apply`. Call [`SpSignerExt::verify_before_signing`] on the
-//! PSBT first: upstream signing does not check that the output scripts follow from the
-//! shares.
+//! Signing itself is *not* re-implemented here: create an upstream
+//! `Signer::new_silent_payments` with [`SpOutputVerifier`], pick the inputs with
+//! `Signer::signing_set`, produce signatures with `SigningSet::sign` (BIP-376 inputs included),
+//! then write them with `Signer::apply`. [`SpOutputVerifier`] runs
+//! [`SpSignerExt::verify_before_signing`] before the `Signer` is created.
 
 use std::collections::HashMap;
 use std::fmt;
 
 use bitcoin::key::TweakedPublicKey;
 use bitcoin::{CompressedPublicKey, ScriptBuf, XOnlyPublicKey};
-use psbt_v2::{FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentVerifier, SpV0Info};
+use psbt_v2::{
+    FundingUtxoError, GetKey, Input, KeyRequest, Psbt, SilentPaymentSignerVerifier, SpV0Info,
+};
 use secp256k1::rand::{CryptoRng, RngCore};
 use secp256k1::{Parity, PublicKey, Scalar, Secp256k1, SecretKey, Signing, Verification};
 use silentpayments::sending::generate_recipient_pubkeys;
@@ -87,9 +88,6 @@ pub enum SpSignerError {
     /// A silent payment output script is empty or differs from the one derived from the
     /// verified ECDH shares.
     OutputScriptMismatch { index: usize },
-    /// Another signer's funding output is only known from `witness_utxo`, and none of the inputs
-    /// being signed is P2TR, so no signature would commit to its script.
-    UnverifiedPrevout { vin: usize },
 }
 
 impl fmt::Display for SpSignerError {
@@ -144,10 +142,6 @@ impl fmt::Display for SpSignerError {
             E::OutputScriptMismatch { index } => write!(
                 f,
                 "output {index}: silent payment script does not match the verified ECDH shares"
-            ),
-            E::UnverifiedPrevout { vin } => write!(
-                f,
-                "input {vin}: funding output unverified and not committed to by any signed input"
             ),
         }
     }
@@ -239,14 +233,11 @@ pub trait SpSignerExt {
 
     /// BIP-375 signer gate: checks that the silent payment output scripts can be signed.
     ///
-    /// Must run on the exact PSBT passed to `Signer::new`. Upstream signing only checks that the
-    /// scripts are set, not that they follow from the shares.
+    /// [`SpOutputVerifier`] runs it inside `Signer::new_silent_payments`, on the PSBT being signed.
+    /// Upstream signing only checks that the scripts are set, not that they follow from the shares.
     ///
-    /// `signed_vins` are the inputs about to be signed. The other signers' funding outputs are
-    /// claims, and a legacy or SegWit v0 signature only commits to its own input's script. A
-    /// P2TR signature with `SIGHASH_DEFAULT` or `SIGHASH_ALL` (the only types BIP-375 allows)
-    /// commits to every prevout script, so an unverifiable funding output of another signer is
-    /// accepted only when one of `signed_vins` is P2TR.
+    /// Funding outputs known only from `witness_utxo` are left to `Signer::signing_set`, which
+    /// refuses to sign unless a signed input is P2TR or every input has a `non_witness_utxo`.
     ///
     /// No-op when the PSBT has no SP outputs.
     ///
@@ -255,14 +246,7 @@ pub trait SpSignerExt {
     /// - Any error of [`Self::derive_sp_output_scripts`], including a failed DLEQ proof.
     /// - [`SpSignerError::OutputScriptMismatch`] if an SP output script is empty or differs from
     ///   the derived one.
-    /// - [`SpSignerError::UnverifiedPrevout`] if an input outside `signed_vins` has no
-    ///   `non_witness_utxo` and none of `signed_vins` is P2TR.
-    /// - [`SpSignerError::MalformedInput`] if a signed index is out of range.
-    fn verify_before_signing<C>(
-        &self,
-        secp: &Secp256k1<C>,
-        signed_vins: &[usize],
-    ) -> Result<(), SpSignerError>
+    fn verify_before_signing<C>(&self, secp: &Secp256k1<C>) -> Result<(), SpSignerError>
     where
         C: Signing + Verification;
 }
@@ -310,13 +294,20 @@ impl SpSignerExt for Psbt {
                 // skipped, mirroring what the receiver will do.
                 let mut summed_keys: Vec<NormalizedSecretKey> =
                     Vec::with_capacity(self.inputs.len());
-                for (vin, input) in self.inputs.iter().enumerate() {
+                for (vin, (input, funding_utxo)) in self
+                    .inputs
+                    .iter()
+                    .zip(self.iter_funding_utxos())
+                    .enumerate()
+                {
+                    let funding_utxo = funding_utxo?;
                     if !is_ecdh_contributing(input, vin)? {
                         continue;
                     }
-                    let input_key = resolve_owned_eligible_key(secp, input, vin, keys)?
-                        .ok_or(SpSignerError::KeyResolution { vin })?;
-                    let is_taproot = funding_output(input)?.script_pubkey.is_p2tr();
+                    let input_key =
+                        resolve_owned_eligible_key(secp, input, funding_utxo, vin, keys)?
+                            .ok_or(SpSignerError::KeyResolution { vin })?;
+                    let is_taproot = funding_utxo.script_pubkey.is_p2tr();
                     summed_keys.push(NormalizedSecretKey::new(secp, input_key, is_taproot));
                 }
 
@@ -351,9 +342,16 @@ impl SpSignerExt for Psbt {
                 // First pass: resolve every owned input and validate, so the PSBT
                 // is never left half-written when a later input errors.
                 let mut owned: Vec<(usize, NormalizedSecretKey)> = Vec::new();
-                for (vin, input) in self.inputs.iter().enumerate() {
+                for (vin, (input, funding_utxo)) in self
+                    .inputs
+                    .iter()
+                    .zip(self.iter_funding_utxos())
+                    .enumerate()
+                {
+                    let funding_utxo = funding_utxo?;
                     // Only contribute shares for inputs this signer actually owns.
-                    let Some(input_key) = resolve_owned_eligible_key(secp, input, vin, keys)?
+                    let Some(input_key) =
+                        resolve_owned_eligible_key(secp, input, funding_utxo, vin, keys)?
                     else {
                         continue;
                     };
@@ -363,7 +361,7 @@ impl SpSignerExt for Psbt {
                     {
                         return Err(SpSignerError::SharesAlreadyPresent);
                     }
-                    let is_taproot = funding_output(input)?.script_pubkey.is_p2tr();
+                    let is_taproot = funding_utxo.script_pubkey.is_p2tr();
                     owned.push((vin, NormalizedSecretKey::new(secp, input_key, is_taproot)));
                 }
                 if owned.is_empty() {
@@ -416,13 +414,19 @@ impl SpSignerExt for Psbt {
         }
 
         // The BIP-352 input set, exactly as the receiver rebuilds it.
-        let mut transaction_inputs = TransactionInputs::with_capacity(self.global.input_count.into());
-        for (vin, input) in self.inputs.iter().enumerate() {
+        let mut transaction_inputs =
+            TransactionInputs::with_capacity(self.global.input_count.into());
+        for (vin, (input, funding_utxo)) in self
+            .inputs
+            .iter()
+            .zip(self.iter_funding_utxos())
+            .enumerate()
+        {
             let outpoint = SpOutPoint::from_txid_and_vout(
                 &input.previous_txid.to_string(),
                 input.spent_output_index.into(),
             )?;
-            let spk = funding_output(input)?.script_pubkey.to_bytes();
+            let spk = funding_utxo?.script_pubkey.to_bytes();
             let pubkey = extract_eligible_input_pubkey(input, vin)?;
             if pubkey.is_none() && is_ecdh_contributing(input, vin)? {
                 return Err(SpSignerError::MissingInputPubkey { vin });
@@ -433,11 +437,7 @@ impl SpSignerExt for Psbt {
         derive_sp_output_scripts_from_inputs(self, secp, &transaction_inputs)
     }
 
-    fn verify_before_signing<C>(
-        &self,
-        secp: &Secp256k1<C>,
-        signed_vins: &[usize],
-    ) -> Result<(), SpSignerError>
+    fn verify_before_signing<C>(&self, secp: &Secp256k1<C>) -> Result<(), SpSignerError>
     where
         C: Signing + Verification,
     {
@@ -454,39 +454,22 @@ impl SpSignerExt for Psbt {
                 return Err(SpSignerError::OutputScriptMismatch { index });
             }
         }
-
-        let mut signs_p2tr = false;
-        for &vin in signed_vins {
-            let input = self.inputs.get(vin).ok_or(SpSignerError::MalformedInput {
-                vin,
-                detail: "signed input index out of range",
-            })?;
-            signs_p2tr |= funding_output(input)?.script_pubkey.is_p2tr();
-        }
-        if !signs_p2tr {
-            // The claimed script type is itself unverified, so a witness-only P2TR claim counts.
-            if let Some(vin) = (0..self.inputs.len()).find(|vin| {
-                !signed_vins.contains(vin) && self.inputs[*vin].non_witness_utxo.is_none()
-            }) {
-                return Err(SpSignerError::UnverifiedPrevout { vin });
-            }
-        }
         Ok(())
     }
 }
 
-/// [`SilentPaymentVerifier`] for [`psbt_v2::Signer::session`].
+/// [`SilentPaymentSignerVerifier`] for [`psbt_v2::Signer::new_silent_payments`].
 ///
-/// Runs [`SpSignerExt::verify_before_signing`] for the inputs the session will sign.
+/// Runs [`SpSignerExt::verify_before_signing`] when the `Signer` is created.
 pub struct SpOutputVerifier<'a, C: Signing + Verification> {
     pub secp: &'a Secp256k1<C>,
 }
 
-impl<C: Signing + Verification> SilentPaymentVerifier for SpOutputVerifier<'_, C> {
+impl<C: Signing + Verification> SilentPaymentSignerVerifier for SpOutputVerifier<'_, C> {
     type Error = SpSignerError;
 
-    fn verify(&self, psbt: &Psbt, signed_inputs: &[usize]) -> Result<(), Self::Error> {
-        psbt.verify_before_signing(self.secp, signed_inputs)
+    fn verify(&self, psbt: &Psbt) -> Result<(), Self::Error> {
+        psbt.verify_before_signing(self.secp)
     }
 }
 
@@ -632,28 +615,25 @@ fn collect_scan_keys(sp_v0_info: &[(usize, SpV0Info)]) -> Vec<CompressedPublicKe
     res
 }
 
-/// Funding output used to classify a BIP-352 input.
+/// Funding output of a lone [`Input`], for the BIP-352 helpers that do not see the whole PSBT.
 ///
-/// Shared by the signer and the extractor so both hash the same script.
-///
-/// [`Input::funding_utxo_untrusted`] still rejects inconsistent UTXO data
-/// (mismatched txid, mismatched witness and non-witness outputs, missing or
-/// out-of-range outputs). BIP-375's vectors, and the PSBTs these roles are asked
-/// to finish, often carry only a witness UTXO for non-P2TR inputs. That
-/// accessor reports [`FundingUtxoError::UnverifiableUtxo`] in that case. The
-/// script is the one BIP-352 hashes, and neither role uses the amount, so
-/// that single error falls back to `witness_utxo`.
-///
-/// A witness-only non-P2TR script is the creator's claim. Callers that have
-/// their own UTXO set should check it before trusting the resulting shares.
-pub(crate) fn funding_output(input: &Input) -> Result<&bitcoin::TxOut, FundingUtxoError> {
-    match input.funding_utxo_untrusted() {
-        Err(FundingUtxoError::UnverifiableUtxo) => input
-            .witness_utxo
-            .as_ref()
-            .ok_or(FundingUtxoError::UnverifiableUtxo),
-        result => result,
+/// Prefers `witness_utxo`, otherwise the spent output of `non_witness_utxo`. It does not
+/// cross-check the two forms. rust-psbt's `Input::funding_utxo` does, but it is crate-private.
+/// The loops over a PSBT's inputs read each input through `Psbt::iter_funding_utxos` first, so
+/// an inconsistent input fails there before this runs.
+fn funding_output(input: &Input) -> Result<&bitcoin::TxOut, FundingUtxoError> {
+    if let Some(utxo) = &input.witness_utxo {
+        return Ok(utxo);
     }
+    let tx = input
+        .non_witness_utxo
+        .as_ref()
+        .ok_or(FundingUtxoError::MissingNonWitnessUtxo)?;
+    let vout = usize::from(input.spent_output_index);
+    tx.output.get(vout).ok_or(FundingUtxoError::OutOfBounds {
+        vout,
+        len: tx.output.len(),
+    })
 }
 
 /// Build the v0 key material from the `sp_v0_info` scan and spend keys.
@@ -814,7 +794,7 @@ fn is_nums_script_path_only(input: &Input, script_pubkey: &bitcoin::ScriptBuf) -
 ///   `Input::silent_payment_secret_key` uses. The tweak is applied after lookup and verified
 ///   against the prevout's output key, so a wrong or malicious `sp_tweak` fails closed here.
 /// - **Plain P2TR**: requests the even-lifted output key by pubkey, like upstream's taproot
-///   key-spend path in `SigningSession::get_input_sigs`.
+///   key-spend path in `SigningSet::sign`.
 /// - **P2WPKH / P2PKH / P2SH-P2WPKH**: iterates `bip32_derivations`, but only after verifying the
 ///   pubkey against the funding script — a wrong pubkey here produces a share the receiver can
 ///   never match.
@@ -823,6 +803,7 @@ fn is_nums_script_path_only(input: &Input, script_pubkey: &bitcoin::ScriptBuf) -
 fn resolve_owned_eligible_key<C, K>(
     secp: &Secp256k1<C>,
     input: &Input,
+    funding_utxo: &bitcoin::TxOut,
     vin: usize,
     keys: &K,
 ) -> Result<Option<SecretKey>, SpSignerError>
@@ -830,7 +811,6 @@ where
     C: Signing + Verification,
     K: GetKey,
 {
-    let funding_utxo = funding_output(input)?;
     let spk = &funding_utxo.script_pubkey;
 
     if !is_eligible(spk.as_bytes()) {
