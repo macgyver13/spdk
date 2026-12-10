@@ -277,7 +277,12 @@ impl SpSignerExt for Psbt {
         // this point means the output scripts are already committed and adding
         // shares can only produce an inconsistent PSBT.
         for (vin, input) in self.inputs.iter().enumerate() {
-            if !input.partial_sigs.is_empty() || input.tap_key_sig.is_some() {
+            if !input.partial_sigs.is_empty()
+                || input.tap_key_sig.is_some()
+                || !input.tap_script_sigs.is_empty()
+                || input.final_script_sig.is_some()
+                || input.final_script_witness.is_some()
+            {
                 return Err(SpSignerError::AlreadySigned { vin });
             }
         }
