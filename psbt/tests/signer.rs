@@ -966,6 +966,32 @@ fn test_single_signer_sp_input_receiver_can_scan() {
     assert_receiver_scan_finds_outputs(&secp, &psbt, &scan_sk, &spend_pk);
 }
 
+/// A held spend key that `sp_tweak` does not turn into the output key is a malformed PSBT, not
+/// an input this signer lacks, so share generation must fail.
+#[test]
+fn test_share_generation_rejects_a_mismatched_sp_tweak() {
+    let secp = secp();
+    let input_spend_sk = sk(1);
+    let scan_pk = pk(&secp, 2);
+    let spend_pk = pk(&secp, 3);
+
+    let mut psbt = new_psbt(vec![sp_output(&scan_pk, &spend_pk)], vec![outpoint(0)]);
+    psbt.inputs[0] = sp_p2tr_input(&secp, outpoint(0), &input_spend_sk, sk(7).secret_bytes());
+    psbt.inputs[0].sp_tweak = Some(sk(8).secret_bytes());
+
+    let result = psbt.add_ecdh_shares(&secp, &mut rng(), &input_spend_sk, ShareMode::Global);
+    assert!(
+        matches!(
+            result,
+            Err(SpSignerError::SpendKey {
+                vin: 0,
+                error: SignError::SilentPaymentTweakMismatch
+            })
+        ),
+        "got {result:?}"
+    );
+}
+
 /// An SP input has no `tap_internal_key` (BIP-352 outputs have no internal
 /// key), so the finalizer must build the key-path witness from `tap_key_sig`
 /// alone. Regression test: rust-psbt's `construct_tap_witness` used to gate
