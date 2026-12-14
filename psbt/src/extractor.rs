@@ -169,7 +169,7 @@ impl SpExtractorExt for Psbt {
             // `NewSilentPaymentExtractorError` is non-exhaustive.
             e => SpExtractorError::NewExtractor(Box::new(e)),
         })?
-        .extract_tx_with_fee_limit(MAX_FEE_RATE)
+        .extract_tx_with_fee_limit(MAX_FEE_RATE, secp)
         .map_err(SpExtractorError::Extractor)
     }
 }
