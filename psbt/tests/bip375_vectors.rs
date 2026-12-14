@@ -3,20 +3,26 @@
 //! Upstream `rust-psbt` is treated as the parse boundary. SPDK is responsible for share placement
 //! semantics and silent payment output derivation.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine as _};
+use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::hex::FromHex;
+use bitcoin::{NetworkKind, PrivateKey, PublicKey, Txid};
 use psbt::extractor::{SpExtractorError, SpExtractorExt};
-use psbt::signer::SpSignerExt;
-use psbt_v2::{Finalizer, Psbt, SilentPaymentState};
-use secp256k1::Secp256k1;
+use psbt::signer::{ShareMode, SpOutputVerifier, SpSignerError, SpSignerExt};
+use psbt_v2::{Finalizer, Psbt, Signer, SilentPaymentState};
+use secp256k1::rand::{self, CryptoRng, RngCore};
+use secp256k1::{All, Secp256k1, SecretKey};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 struct TestVectors {
     valid: Vec<TestVector>,
     invalid: Vec<TestVector>,
+    workflows: Vec<WorkflowStep>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -238,7 +244,7 @@ fn test_bip375_extractor_verifies_sp_output_scripts() {
     let vectors = load_vectors();
     let mut failures = Vec::new();
 
-    for vector in vectors.valid.iter().filter(|v| v.task == Task::Finalize || v.task == Task::Sign) {
+    for vector in vectors.valid.iter().filter(|v| v.task == Task::Finalize) {
         let psbt =
             parse_psbt(&vector.psbt).expect("valid vector must deserialize through rust-psbt");
         let finalized = match psbt
@@ -288,4 +294,251 @@ fn test_bip375_extractor_verifies_sp_output_scripts() {
         println!("FAILED: {failure}");
     }
     assert!(failures.is_empty(), "{} vector(s) failed", failures.len());
+}
+
+/// One role's step in a workflow. Each step starts from the previous step's expected PSBT.
+#[derive(Debug, Deserialize)]
+struct WorkflowStep {
+    description: String,
+    task: WorkflowTask,
+    psbt: String,
+    expected: WorkflowExpected,
+    #[serde(default)]
+    supplementary: WorkflowSupplementary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkflowTask {
+    Create,
+    Update,
+    Sign,
+    Finalize,
+    Extract,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkflowExpected {
+    psbt: String,
+    psbt_unique_id: Option<Txid>,
+    tx: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WorkflowSupplementary {
+    #[serde(default)]
+    inputs: Vec<WorkflowInput>,
+    #[serde(default)]
+    dleq_aux_rand: Vec<DleqAuxRand>,
+}
+
+/// An input of a sign step. `private_key` is empty for an input another signer owns.
+#[derive(Debug, Deserialize)]
+struct WorkflowInput {
+    input_index: usize,
+    #[serde(default)]
+    private_key: String,
+}
+
+/// The aux_rand the vector's signer used for one DLEQ proof: a global proof when
+/// `input_index` is absent, otherwise the proof for that input's share.
+#[derive(Debug, Deserialize)]
+struct DleqAuxRand {
+    input_index: Option<usize>,
+    aux_rand: String,
+}
+
+/// Hands `add_ecdh_shares` the vector's aux_rand values, one per DLEQ proof it generates.
+struct AuxRand(std::vec::IntoIter<[u8; 32]>);
+
+impl RngCore for AuxRand {
+    fn next_u32(&mut self) -> u32 {
+        unimplemented!("add_ecdh_shares draws aux_rand with fill_bytes")
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        unimplemented!("add_ecdh_shares draws aux_rand with fill_bytes")
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let aux_rand = self
+            .0
+            .next()
+            .expect("add_ecdh_shares drew more aux_rand than the vector supplies");
+        dest.copy_from_slice(&aux_rand);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+impl CryptoRng for AuxRand {}
+
+/// Runs the BIP-375 Signer for one sign step: add the shares this signer owns, commit the
+/// output scripts once every eligible input has a share, then sign the owned inputs.
+fn run_workflow_sign(step: &WorkflowStep, secp: &Secp256k1<All>) -> Result<Psbt, String> {
+    let mut psbt = parse_psbt(&step.psbt).map_err(|e| format!("parse failed: {e}"))?;
+
+    let owned: Vec<&WorkflowInput> = step
+        .supplementary
+        .inputs
+        .iter()
+        .filter(|input| !input.private_key.is_empty())
+        .collect();
+    let keys: BTreeMap<PublicKey, PrivateKey> = owned
+        .iter()
+        .map(|input| {
+            let secret: SecretKey = input.private_key.parse().expect("vector key must be valid");
+            let key = PrivateKey::new(secret, NetworkKind::Test);
+            (key.public_key(secp), key)
+        })
+        .collect();
+
+    if !step.supplementary.dleq_aux_rand.is_empty() {
+        // Every step supplies at most one aux_rand, so the order add_ecdh_shares draws them in
+        // (owned inputs by index, then scan keys sorted) is not exercised.
+        let entries = &step.supplementary.dleq_aux_rand;
+        let mode = if entries.iter().any(|e| e.input_index.is_some()) {
+            ShareMode::Partial
+        } else {
+            ShareMode::Global
+        };
+        let aux_rand: Vec<[u8; 32]> = entries
+            .iter()
+            .map(|e| <[u8; 32]>::from_hex(&e.aux_rand).expect("aux_rand must be 32 hex bytes"))
+            .collect();
+        let mut rng = AuxRand(aux_rand.into_iter());
+        psbt.add_ecdh_shares(secp, &mut rng, &keys, mode)
+            .map_err(|e| format!("add_ecdh_shares failed: {e}"))?;
+        if rng.0.len() != 0 {
+            return Err(format!("{} aux_rand value(s) left unused", rng.0.len()));
+        }
+    }
+
+    if psbt
+        .outputs
+        .iter()
+        .any(|o| o.sp_v0_info.is_some() && o.script_pubkey.is_empty())
+    {
+        match psbt.derive_sp_output_scripts(secp) {
+            Ok(scripts) => {
+                psbt = psbt
+                    .commit_silent_payment_outputs(scripts)
+                    .map_err(|e| format!("commit_silent_payment_outputs failed: {e}"))?;
+            }
+            // Another signer has yet to add its share, so nobody may sign yet.
+            Err(SpSignerError::MissingShare { .. }) => return Ok(psbt),
+            Err(e) => return Err(format!("derive_sp_output_scripts failed: {e}")),
+        }
+    }
+
+    let resolved = psbt
+        .try_resolve()
+        .map_err(|e| format!("try_resolve failed: {e:?}"))?;
+    let signer = Signer::new_silent_payments(resolved, &SpOutputVerifier { secp })
+        .map_err(|e| format!("Signer::new_silent_payments failed: {e:?}"))?;
+    let sigs = signer
+        .signing_set(owned.iter().map(|input| input.input_index))
+        .map_err(|e| format!("signing_set failed: {e:?}"))?
+        .sign(&keys, secp)
+        .map_err(|e| format!("sign failed: {e:?}"))?;
+    Ok(signer
+        .apply(sigs)
+        .map_err(|e| format!("apply failed: {e:?}"))?
+        .psbt())
+}
+
+fn run_workflow_finalize(step: &WorkflowStep, secp: &Secp256k1<All>) -> Result<Psbt, String> {
+    let psbt = parse_psbt(&step.psbt).map_err(|e| format!("parse failed: {e}"))?;
+    let resolved = psbt
+        .try_resolve()
+        .map_err(|e| format!("try_resolve failed: {e:?}"))?;
+    Ok(Finalizer::new(resolved)
+        .map_err(|e| format!("Finalizer::new failed: {e:?}"))?
+        .finalize(secp)
+        .map_err(|e| format!("finalize failed: {e:?}"))?
+        .psbt())
+}
+
+fn check_psbt_unique_id(psbt: &Psbt, expected: &WorkflowExpected) -> Result<(), String> {
+    let Some(expected_id) = expected.psbt_unique_id else {
+        return Ok(());
+    };
+    let id = psbt
+        .clone()
+        .try_resolve()
+        .map_err(|e| format!("try_resolve failed: {e:?}"))?
+        .id();
+    if id != expected_id {
+        return Err(format!("psbt_unique_id {id}, expected {expected_id}"));
+    }
+    Ok(())
+}
+
+fn check_expected_psbt(psbt: &Psbt, expected: &WorkflowExpected) -> Result<(), String> {
+    let expected_psbt =
+        parse_psbt(&expected.psbt).map_err(|e| format!("expected PSBT parse failed: {e}"))?;
+    if *psbt != expected_psbt {
+        return Err(format!(
+            "PSBT differs from expected\n  got:      {}\n  expected: {}",
+            BASE64_STANDARD.encode(psbt.serialize()),
+            expected.psbt
+        ));
+    }
+    check_psbt_unique_id(psbt, expected)
+}
+
+fn run_workflow_step(step: &WorkflowStep, secp: &Secp256k1<All>) -> Result<(), String> {
+    match step.task {
+        // Creator and Updater are rust-psbt roles with no silent payment work for SPDK.
+        WorkflowTask::Create | WorkflowTask::Update => Ok(()),
+        WorkflowTask::Sign => check_expected_psbt(&run_workflow_sign(step, secp)?, &step.expected),
+        WorkflowTask::Finalize => {
+            check_expected_psbt(&run_workflow_finalize(step, secp)?, &step.expected)
+        }
+        WorkflowTask::Extract => {
+            let psbt = parse_psbt(&step.psbt).map_err(|e| format!("parse failed: {e}"))?;
+            check_psbt_unique_id(&psbt, &step.expected)?;
+            let tx = psbt
+                .extract_tx(secp)
+                .map_err(|e| format!("extract failed: {e}"))?;
+            let expected_tx = step
+                .expected
+                .tx
+                .as_deref()
+                .ok_or("extract step has no expected tx")?;
+            if serialize_hex(&tx) != expected_tx {
+                return Err(format!(
+                    "transaction differs from expected\n  got:      {}\n  expected: {expected_tx}",
+                    serialize_hex(&tx)
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Replays the sign, finalize and extract steps of each workflow with SPDK and compares every
+/// result with the step's expected PSBT or transaction. The sign steps generate the ECDH shares
+/// and DLEQ proofs from the vector's keys and aux_rand, so the shares and proofs must match the
+/// vector byte for byte.
+#[test]
+fn test_bip375_workflows() {
+    let secp = Secp256k1::new();
+    let mut failures = Vec::new();
+
+    for step in &load_vectors().workflows {
+        if let Err(reason) = run_workflow_step(step, &secp) {
+            println!("FAILED: {}\n  {reason}", step.description);
+            failures.push(reason);
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} BIP-375 workflow step(s) failed",
+        failures.len()
+    );
 }

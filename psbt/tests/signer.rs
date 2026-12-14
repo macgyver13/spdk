@@ -14,15 +14,15 @@
 //!   8. Inputs the signer and the receiver disagree on: an uncompressed P2PKH key, and a non-P2TR
 //!      funding UTXO given only as `witness_utxo`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use bitcoin::bip32::{DerivationPath, Fingerprint};
+use bitcoin::bip32::{DerivationPath, Fingerprint, Xpriv};
 use bitcoin::hashes::Hash;
 use bitcoin::key::TapTweak;
 use bitcoin::sighash::{Prevouts, SighashCache};
 use bitcoin::{
-    Amount, CompressedPublicKey, OutPoint, ScriptBuf, Sequence, Transaction, TxOut, Txid,
-    XOnlyPublicKey,
+    Amount, CompressedPublicKey, NetworkKind, OutPoint, PrivateKey, ScriptBuf, Sequence,
+    Transaction, TxOut, Txid, XOnlyPublicKey,
 };
 use psbt::signer::{
     ShareMode, SpOutputVerifier, SpSignerError, SpSignerExt, extract_eligible_input_pubkey,
@@ -571,6 +571,55 @@ fn test_single_signer_ignores_non_eligible_input() {
         .find(|o| o.sp_v0_info.is_some())
         .unwrap();
     assert!(sp_out.script_pubkey.is_p2tr());
+}
+
+/// A key backend that cannot answer a BIP 32 request must not stop share generation: the
+/// public-key lookup still finds the key, as it does for rust-psbt's `Signer`.
+#[test]
+fn test_global_shares_with_public_key_map() {
+    let secp = secp();
+    let spend_sk = sk(1);
+
+    let mut psbt = new_psbt(
+        vec![sp_output(&pk(&secp, 2), &pk(&secp, 3))],
+        vec![outpoint(0)],
+    );
+    psbt.inputs[0] = p2wpkh_input(&secp, outpoint(0), &spend_sk);
+
+    let key = PrivateKey::new(spend_sk, NetworkKind::Test);
+    let keys = BTreeMap::from([(key.public_key(&secp), key)]);
+    psbt.add_ecdh_shares(&secp, &mut rng(), &keys, ShareMode::Global)
+        .unwrap();
+
+    assert!(!psbt.global.sp_ecdh_shares.is_empty());
+}
+
+/// An `Xpriv` backend cannot answer a public-key request. An input another signer owns must
+/// be skipped, not turned into an error.
+#[test]
+fn test_partial_shares_with_xpriv_skip_other_signers_input() {
+    let secp = secp();
+    let xpriv = Xpriv::new_master(NetworkKind::Test, &[7; 32]).unwrap();
+    let path: DerivationPath = "m/84'/1'/0'/0/0".parse().unwrap();
+    let owned_sk = xpriv.derive_priv(&secp, &path).unwrap().private_key;
+
+    let mut psbt = new_psbt(
+        vec![sp_output(&pk(&secp, 2), &pk(&secp, 3))],
+        vec![outpoint(0), outpoint(1)],
+    );
+    psbt.inputs[0] = p2wpkh_input(&secp, outpoint(0), &owned_sk);
+    psbt.inputs[0].bip32_derivations.insert(
+        bitcoin::PublicKey::new(owned_sk.public_key(&secp)),
+        (xpriv.fingerprint(&secp), path),
+    );
+    // Derived from another signer's fingerprint.
+    psbt.inputs[1] = p2wpkh_input(&secp, outpoint(1), &sk(4));
+
+    psbt.add_ecdh_shares(&secp, &mut rng(), &xpriv, ShareMode::Partial)
+        .unwrap();
+
+    assert!(!psbt.inputs[0].sp_ecdh_shares.is_empty());
+    assert!(psbt.inputs[1].sp_ecdh_shares.is_empty());
 }
 
 // ── 4. extract_eligible_input_pubkey unit tests ───────────────────────────────
@@ -1209,8 +1258,11 @@ fn test_uncompressed_p2pkh_cosigner_receiver_can_scan() {
     let mut receiver_inputs = TransactionInputs::with_capacity(2);
     let alice = &psbt.inputs[0];
     receiver_inputs.push(
-        SpOutPoint::from_txid_and_vout(&alice.previous_txid.to_string(), alice.spent_output_index.into())
-            .unwrap(),
+        SpOutPoint::from_txid_and_vout(
+            &alice.previous_txid.to_string(),
+            alice.spent_output_index.into(),
+        )
+        .unwrap(),
         p2wpkh_script(&secp, &alice_sk).to_bytes(),
         Some(alice_sk.public_key(&secp)),
     );
@@ -1224,8 +1276,11 @@ fn test_uncompressed_p2pkh_cosigner_receiver_can_scan() {
     .unwrap();
     assert_eq!(bob_key, None, "receiver skips an uncompressed P2PKH key");
     receiver_inputs.push(
-        SpOutPoint::from_txid_and_vout(&bob.previous_txid.to_string(), bob.spent_output_index.into())
-            .unwrap(),
+        SpOutPoint::from_txid_and_vout(
+            &bob.previous_txid.to_string(),
+            bob.spent_output_index.into(),
+        )
+        .unwrap(),
         bob_spk.to_bytes(),
         bob_key,
     );

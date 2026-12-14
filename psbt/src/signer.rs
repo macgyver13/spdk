@@ -68,8 +68,6 @@ pub enum SpSignerError {
     /// [`ShareMode::Global`]: an eligible input's key could not be resolved from the
     /// provided `psbt_v2::GetKey`, so the global share cannot cover every input.
     KeyResolution { vin: usize },
-    /// The `psbt_v2::GetKey` backend errored during a lookup.
-    GetKey { vin: usize, error: String },
     /// [`ShareMode::Partial`]: none of the inputs are owned by the provided keys.
     NoOwnedInputs,
     /// Shares for the requested mode already exist; refusing to overwrite.
@@ -122,7 +120,6 @@ impl fmt::Display for SpSignerError {
                 f,
                 "single signer cannot resolve the spending key for eligible input {vin}"
             ),
-            E::GetKey { vin, error } => write!(f, "input {vin}: GetKey backend error: {error}"),
             E::NoOwnedInputs => f.write_str("no inputs owned by the provided keys"),
             E::SharesAlreadyPresent => {
                 f.write_str("ECDH shares already present, refusing to overwrite")
@@ -683,12 +680,16 @@ fn is_ecdh_contributing(input: &Input, vin: usize) -> Result<bool, SpSignerError
 ///
 /// - **SP P2TR** (`sp_tweak` set): rust-psbt's `Input::silent_payment_secret_key`, the lookup
 ///   signing uses. It verifies the tweaked key against the prevout's output key, so a wrong or
-///   malicious `sp_tweak` fails closed here. A `keys` backend error counts as not found.
+///   malicious `sp_tweak` fails closed here.
 /// - **Plain P2TR**: requests the even-lifted output key by pubkey, like upstream's taproot
 ///   key-spend path in `SigningSet::sign`.
 /// - **P2WPKH / P2PKH / P2SH-P2WPKH**: requests the `bip32_derivations` key the funding script
 ///   commits to, as named by `Input::silent_payment_input`. Any other key would produce a share the
 ///   receiver can never match.
+///
+/// A `keys` backend error counts as not found, as in upstream signing: a backend that cannot
+/// answer one kind of request, such as a public-key map asked for a BIP 32 key, may still
+/// answer the next.
 ///
 /// Returns `Ok(None)` for inputs that are not eligible or not owned by `keys`.
 fn resolve_owned_eligible_key<C, K>(
@@ -708,13 +709,8 @@ where
         return Ok(None);
     }
 
-    let get = |req: KeyRequest| -> Result<Option<SecretKey>, SpSignerError> {
-        keys.get_key(&req, secp)
-            .map(|opt| opt.map(|sk| sk.inner))
-            .map_err(|e| SpSignerError::GetKey {
-                vin,
-                error: format!("{e:?}"),
-            })
+    let get = |req: KeyRequest| -> Option<SecretKey> {
+        keys.get_key(&req, secp).ok().flatten().map(|sk| sk.inner)
     };
 
     if input.sp_tweak.is_some() {
@@ -739,7 +735,7 @@ where
         }
         let output_xonly = XOnlyPublicKey::from_slice(&spk.as_bytes()[2..34])?;
         let request = bitcoin::PublicKey::new(output_xonly.public_key(Parity::Even));
-        return Ok(get(KeyRequest::Pubkey(request))?
+        return Ok(get(KeyRequest::Pubkey(request))
             .filter(|sk| sk.x_only_public_key(secp).0 == output_xonly));
     }
 
@@ -749,11 +745,11 @@ where
         return Ok(None);
     };
     let sk = match input.bip32_derivations.get(&pk) {
-        Some(key_source) => match get(KeyRequest::Bip32(key_source.clone()))? {
+        Some(key_source) => match get(KeyRequest::Bip32(key_source.clone())) {
             Some(sk) => Some(sk),
-            None => get(KeyRequest::Pubkey(pk))?,
+            None => get(KeyRequest::Pubkey(pk)),
         },
-        None => get(KeyRequest::Pubkey(pk))?,
+        None => get(KeyRequest::Pubkey(pk)),
     };
     Ok(sk.filter(|sk| sk.public_key(secp) == pk.inner))
 }
